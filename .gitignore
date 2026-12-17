@@ -7,3 +7,14 @@ next-env.d.ts
 *.log
 test-results/
 playwright-report/
+
+# 后端构建产物与本地缓存
+backend/.cache/
+backend/bin/
+backend/tmp/
+*.exe
+
+# 本地数据卷
+Database/
+Redis/
+*.pid
