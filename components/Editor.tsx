@@ -1,0 +1,537 @@
+import { useState, useRef } from 'react'
+import { Backspace, CaretDown, Check, Heart, Info as InfoIcon } from '@phosphor-icons/react'
+import {
+  calculate,
+  cents,
+  expenseCats,
+  id,
+  incomeCats,
+  isBack,
+  monthOf,
+  raw,
+  reserve,
+  saveEntry,
+  split,
+  transfer,
+  type Entry,
+  type Item,
+  type Kind,
+} from '@/lib/ledger'
+import { useApp } from './context'
+import { Cat } from './Art'
+import { Field, Info, Mark, Modal, Segment } from './UI'
+
+export function EntryEditor({
+  draft,
+  edit,
+  review = false,
+}: {
+  draft?: Partial<Item>
+  edit?: Entry
+  review?: boolean
+}) {
+  const { book, scope, demo, now, update, close, notify, open, setMonth, money } = useApp()
+  const cacheKey = 'swift:draft:' + demo + scope
+  const [cached] = useState(() =>
+    !draft && !edit ? JSON.parse(sessionStorage.getItem(cacheKey) || 'null') : null,
+  )
+  const base = edit || draft || cached?.entry
+  const [entry, setEntry] = useState<Item>(() => ({
+    id: id(),
+    kind: '支出',
+    time: now,
+    category: '餐饮',
+    account: book.accounts[0]?.name || '',
+    title: '',
+    source: '手记',
+    amount: 0,
+    ...base,
+  }))
+  const [text, setText] = useState<string>(cached?.text ?? (entry.amount ? raw(entry.amount) : ''))
+  const [continuous, setContinuous] = useState(false),
+    [more, setMore] = useState(!!base?.note || !!base?.tags || !!base?.claim || !!base?.goal)
+  const [check, setCheck] = useState(book.shared && review)
+  const [expanded, setExpanded] = useState(false),
+    [error, setError] = useState(''),
+    [saved, setSaved] = useState('')
+  const [payer, setPayer] = useState(
+    !edit || entry.paid === entry.amount ? '我' : !entry.paid ? '阿遥' : '双方',
+  )
+  const [style, setStyle] = useState(edit && book.shared ? '指定金额' : '平摊')
+  const [percent, setPercent] = useState('50'),
+    [paid, setPaid] = useState(raw(entry.paid || 0))
+  const [mine, setMine] = useState(raw(entry.share || 0)),
+    [other, setOther] = useState(raw(entry.amount - (entry.share || 0)))
+  const [use, setUse] = useState(entry.use ? raw(Math.abs(entry.use)) : ''),
+    [claim, setClaim] = useState(entry.claim ? raw(entry.claim) : '')
+  const input = useRef<HTMLInputElement>(null),
+    lock = useRef(false)
+  const kind = entry.kind,
+    linked = !!entry.origin,
+    moving = transfer(kind)
+  const categories = kind === '收入' ? incomeCats : expenseCats
+  const goal = book.goals.find((g) => g.id === entry.goal)
+  const set = (part: Partial<Item>) => setEntry((e) => ({ ...e, ...part }))
+  function changeKind(k: Kind) {
+    set({
+      kind: k,
+      category: k === '收入' ? '工资' : k === '支出' ? '餐饮' : '',
+      to: transfer(k)
+        ? book.accounts.find((a) => a.name !== entry.account && (k !== '还款' || a.kind === '信用卡'))?.name
+        : undefined,
+      goal: undefined,
+    })
+    setUse('')
+    setClaim('')
+    setExpanded(false)
+  }
+  function leave() {
+    if (!edit && !draft && (text || entry.title || entry.note)) {
+      sessionStorage.setItem(cacheKey, JSON.stringify({ entry, text }))
+      notify(book.name + ' · 草稿已暂存本页')
+    } else if (!edit && !draft) sessionStorage.removeItem(cacheKey)
+    close()
+  }
+  let amount = 0,
+    paidMinor = 0,
+    myShare = 0,
+    issue = ''
+  try {
+    amount = calculate(text)
+    if (book.shared) {
+      paidMinor = payer === '我' ? amount : payer === '阿遥' ? 0 : cents(paid, true)
+      if (paidMinor > amount) throw Error('实付超过总额')
+      if (style === '平摊') myShare = split(amount, 1, 2, paidMinor > 0)
+      else if (style === '按比例') myShare = split(amount, cents(percent, true), 10000, paidMinor > 0)
+      else {
+        myShare = cents(mine, true)
+        if (myShare + cents(other, true) !== amount) throw Error('两人应担合计须等于总额')
+      }
+    }
+  } catch (err) {
+    issue = (err as Error).message
+  }
+  function key(v: string) {
+    setError('')
+    setSaved('')
+    if (v === '删除') setText((t) => t.slice(0, -1))
+    else if (v === '=') {
+      if (!amount) setError(issue)
+      else setText(raw(amount))
+    } else setText((t) => (t + v).slice(0, 42))
+    input.current?.focus({ preventScroll: true })
+  }
+  const pending = book.shared && (payer !== '我' || style !== '平摊' || !!edit)
+  function save() {
+    if (lock.current) return
+    setError('')
+    if (!amount || (issue && check)) {
+      setError(issue || '请输入金额')
+      return
+    }
+    if (book.shared && !check) {
+      setCheck(true)
+      return
+    }
+    try {
+      const row: Item = {
+        ...entry,
+        amount,
+        title: entry.title.trim() || entry.category || kind,
+        claim: kind === '支出' && claim ? cents(claim) : undefined,
+        use: goal && use ? (isBack(entry) ? -1 : 1) * cents(use) : undefined,
+        status: entry.time > now ? '待发生' : pending ? '待确认' : undefined,
+      }
+      if (book.shared) {
+        row.paid = paidMinor
+        row.share = myShare
+        if (edit) {
+          row.id = id()
+          row.source = '更正 ' + edit.id
+          delete (row as Entry).history
+        }
+      }
+      const message = row.status
+        ? row.status === '待发生'
+          ? '已加入待办'
+          : '已提交，等待阿遥确认'
+        : edit
+          ? '已保存更正'
+          : row.title + ' ' + money(amount, true) + ' 已记入' + book.name
+      lock.current = true
+      if (!update((b) => saveEntry(b, row), message, true)) {
+        lock.current = false
+        return
+      }
+      if (!edit && !draft) sessionStorage.removeItem(cacheKey)
+      if (!row.status) setMonth(monthOf(row.time))
+      if (continuous && !book.shared && !linked && !edit) {
+        setEntry({
+          kind,
+          id: id(),
+          time: entry.time,
+          account: entry.account,
+          category: entry.category,
+          title: '',
+          to: entry.to,
+          amount: 0,
+        })
+        setText('')
+        setUse('')
+        setClaim('')
+        setSaved(message)
+        setMore(false)
+        setTimeout(() => {
+          lock.current = false
+        }, 350)
+      } else {
+        close()
+        if (book.shared && !row.status) open({ kind: 'detail', id: row.id })
+      }
+    } catch (err) {
+      lock.current = false
+      setError((err as Error).message)
+    }
+  }
+  const err = error && (
+    <p className="error" role="alert">
+      {error}
+    </p>
+  )
+  if (check)
+    return (
+      <Modal title="核对共同支出" onClose={() => setCheck(false)}>
+        <div className="stack split">
+          <div className="mx-auto chip">
+            <Heart />
+            {book.name} · 共同可见
+          </div>
+          <button className="text-center" onClick={() => setCheck(false)}>
+            <strong className="text-4xl block mb-2 money">{money(amount)}</strong>
+            <small>
+              {entry.title || kind} / {entry.category} / {entry.time.replace('T', ' ')}
+            </small>
+          </button>
+          <div className="divider" />
+          <div className="between">
+            <h3>谁付的钱</h3>
+            <button className="link" onClick={() => setPayer('双方')}>
+              两人都付了？
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            {['我', '阿遥'].map((name, i) => (
+              <button
+                className="choice"
+                key={name}
+                aria-pressed={payer === name}
+                onClick={() => setPayer(name)}
+              >
+                <Cat gray={!!i} className="w-10" />
+                {name}
+                {payer === name && <Check className="ml-auto" />}
+              </button>
+            ))}
+          </div>
+          {payer === '双方' && (
+            <div className="grid grid-cols-2 gap-3">
+              <Field title="我实付">
+                <input inputMode="decimal" value={paid} onChange={(e) => setPaid(e.target.value)} />
+              </Field>
+              <Field title="阿遥实付">
+                <input readOnly value={money(amount - paidMinor)} />
+              </Field>
+            </div>
+          )}
+          <h3>怎么分</h3>
+          <Segment values={['平摊', '按比例', '指定金额']} current={style} choose={setStyle} />
+          {style === '按比例' && (
+            <div className="grid grid-cols-2 gap-3">
+              {[0, 1].map((i) => (
+                <Field key={i} title={i ? '阿遥 (%)' : '我 (%)'}>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.01"
+                    value={i ? +(100 - Number(percent)).toFixed(2) : percent}
+                    onChange={(e) =>
+                      setPercent(i ? String(+(100 - Number(e.target.value)).toFixed(2)) : e.target.value)
+                    }
+                  />
+                </Field>
+              ))}
+            </div>
+          )}
+          {style === '指定金额' && (
+            <div className="grid grid-cols-2 gap-3">
+              <Field title="我承担">
+                <input value={mine} inputMode="decimal" onChange={(e) => setMine(e.target.value)} />
+              </Field>
+              <Field title="阿遥承担">
+                <input value={other} inputMode="decimal" onChange={(e) => setOther(e.target.value)} />
+              </Field>
+              <button
+                className="link col-span-2"
+                onClick={() => {
+                  try {
+                    setOther(raw(Math.max(0, amount - cents(mine, true))))
+                  } catch {
+                    setError('请检查我的应担')
+                  }
+                }}
+              >
+                一键补给另一方
+              </button>
+            </div>
+          )}
+          {issue ? (
+            <p className="error">{issue}</p>
+          ) : (
+            <div className="card">
+              <Info label="我承担">{money(myShare)}</Info>
+              <Info label="阿遥承担">{money(amount - myShare)}</Info>
+              <div className="divider my-2" />
+              <div className="between text-green font-bold">
+                <span>记账后，我{paidMinor >= myShare ? '应收' : '应付'}</span>
+                {money(Math.abs(paidMinor - myShare))}
+              </div>
+            </div>
+          )}
+          <details>
+            <summary>
+              <InfoIcon /> 对方可见分摊明细，个人账户保持私密。
+            </summary>
+            <p>共享日期、金额、分类、公开用途、双方实付与应担。当前为本机体验。</p>
+          </details>
+          {err}
+          <button className="primary" disabled={!!issue} onClick={save}>
+            {pending ? '请阿遥确认' : '确认记入情侣本'}
+          </button>
+        </div>
+      </Modal>
+    )
+  const ordinary = kind === '支出' || kind === '收入'
+  return (
+    <Modal
+      title={edit ? '更正流水' : book.name}
+      onClose={leave}
+      action={
+        !edit && !linked && !book.shared ? (
+          <button
+            className={'link ' + (!continuous ? 'text-muted' : '')}
+            onClick={() => setContinuous(!continuous)}
+          >
+            {continuous && <Check />}连续记
+          </button>
+        ) : (
+          <small>{book.shared ? '共同可见' : kind}</small>
+        )
+      }
+    >
+      <div className="editor stack">
+        {cached && !saved && <small>已恢复「{book.name}」未完成的草稿</small>}
+        {!linked && !entry.bill && !book.shared && !edit ? (
+          <>
+            <Segment
+              values={['支出', '收入', '转账', '还款']}
+              current={kind}
+              choose={(v) => changeKind(v as Kind)}
+            />
+            <div className="flex gap-4">
+              {(['借出', '借入'] as Kind[]).map((k) => (
+                <button className={kind === k ? 'link' : 'minor'} key={k} onClick={() => changeKind(k)}>
+                  {k}
+                </button>
+              ))}
+              <button className="minor ml-auto" onClick={() => open({ kind: 'templates' })}>
+                常用模板
+              </button>
+            </div>
+          </>
+        ) : (
+          <div className="between">
+            <b>
+              {book.name} · {kind}
+            </b>
+            <small>{book.shared ? '共同可见' : '仅自己可见'}</small>
+          </div>
+        )}
+        <label className="amountInput">
+          <span>金额</span>
+          <b>¥</b>
+          <input
+            ref={input}
+            aria-label="金额"
+            placeholder="0.00"
+            inputMode="none"
+            value={text}
+            maxLength={42}
+            onChange={(e) => {
+              setText(e.target.value)
+              setError('')
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') save()
+            }}
+          />
+        </label>
+        {edit && (
+          <small>
+            原金额 {money(edit.amount)} · {edit.time.slice(0, 10)}，保存后保留历史版本。
+          </small>
+        )}
+        {ordinary && (
+          <div className="categories">
+            {(expanded ? categories : categories.slice(0, 4)).map((c) => (
+              <button
+                className={!expanded && categories.length > 4 && c === categories[3] ? 'fourth' : ''}
+                key={c}
+                aria-pressed={entry.category === c}
+                onClick={() => set({ category: c })}
+              >
+                <Mark name={c} />
+                {c}
+              </button>
+            ))}
+            {categories.length > 4 && (
+              <button onClick={() => setExpanded(!expanded)}>
+                <span className="mark">
+                  <CaretDown size={17} />
+                </span>
+                {expanded
+                  ? '收起'
+                  : categories.slice(0, 4).includes(entry.category)
+                    ? '更多'
+                    : entry.category}
+              </button>
+            )}
+          </div>
+        )}
+        <div className={book.shared ? '' : 'grid grid-cols-[2fr_3fr] gap-2'}>
+          {!book.shared && (
+            <select
+              aria-label={moving ? '转出账户' : '账户'}
+              value={entry.account}
+              onChange={(e) => set({ account: e.target.value })}
+            >
+              {book.accounts.map((a) => (
+                <option key={a.name}>{a.name}</option>
+              ))}
+            </select>
+          )}
+          <input
+            type="datetime-local"
+            aria-label="发生时间"
+            value={entry.time}
+            onChange={(e) => set({ time: e.target.value })}
+          />
+        </div>
+        {moving && (
+          <Field title="转入账户">
+            <select value={entry.to || ''} onChange={(e) => set({ to: e.target.value })}>
+              <option value="">请选择转入账户</option>
+              {book.accounts
+                .filter((a) => a.name !== entry.account)
+                .map((a) => (
+                  <option key={a.name}>{a.name}</option>
+                ))}
+            </select>
+          </Field>
+        )}
+        <div className="flex gap-2">
+          <input
+            aria-label="用途"
+            placeholder={book.shared ? '公开用途，如晚饭' : '商户或用途（选填）'}
+            value={entry.title}
+            onChange={(e) => set({ title: e.target.value })}
+          />
+          <button onClick={() => setMore(!more)} className="link shrink-0">
+            {more ? '收起' : book.shared ? '关联目标' : '更多信息'}
+            <CaretDown />
+          </button>
+        </div>
+        {more && (
+          <>
+            {!book.shared && (
+              <>
+                <input
+                  aria-label="备注"
+                  placeholder="备注"
+                  value={entry.note || ''}
+                  onChange={(e) => set({ note: e.target.value })}
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    placeholder="标签，逗号分隔"
+                    aria-label="标签"
+                    value={entry.tags || ''}
+                    onChange={(e) => set({ tags: e.target.value })}
+                  />
+                  <input
+                    placeholder="支付渠道"
+                    aria-label="支付渠道"
+                    value={entry.channel || ''}
+                    onChange={(e) => set({ channel: e.target.value })}
+                  />
+                </div>
+                {kind === '支出' && (
+                  <input
+                    inputMode="decimal"
+                    aria-label="可报销金额"
+                    placeholder="可报销金额（选填）"
+                    value={claim}
+                    onChange={(e) => setClaim(e.target.value)}
+                  />
+                )}
+              </>
+            )}
+            {kind === '支出' && (
+              <select
+                value={entry.goal || ''}
+                aria-label="关联目标"
+                onChange={(e) => {
+                  set({ goal: e.target.value })
+                  setUse('')
+                }}
+              >
+                <option value="">不关联目标</option>
+                {book.goals
+                  .filter((g) => g.state === '进行中')
+                  .map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+              </select>
+            )}
+            {goal && !!goal.target && !book.shared && (
+              <Field
+                title={
+                  isBack(entry)
+                    ? '退款重存金额（可选）'
+                    : '使用预留金额（当前账户已留 ' + money(reserve(book, goal, entry.account)) + '）'
+                }
+              >
+                <input inputMode="decimal" value={use} onChange={(e) => setUse(e.target.value)} />
+              </Field>
+            )}
+          </>
+        )}
+        <div className="keypad">
+          {['7', '8', '9', '删除', '4', '5', '6', '+', '1', '2', '3', '-', '.', '0', '00', '='].map((k) => (
+            <button key={k} aria-label={k} onClick={() => key(k)}>
+              {k === '删除' ? <Backspace size={22} /> : k}
+            </button>
+          ))}
+        </div>
+        {saved && <p className="notice">{saved}</p>}
+        {err}
+        <button className="primary save" onClick={save}>
+          {book.shared ? '核对共同支出' : entry.time > now ? '加入待办' : edit ? '保存更正' : '保存' + kind}{' '}
+          {amount > 0 && money(amount)}
+        </button>
+      </div>
+    </Modal>
+  )
+}
