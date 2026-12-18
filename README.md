@@ -12,9 +12,34 @@
 
 [开发交接说明](contracts/README.md) · [完整接口目录和字段](contracts/API.md) · [OpenAPI 3.1](contracts/openapi.yaml) · [MCP 工具](contracts/mcp-tools.json) · [请求和响应示例](contracts/examples.json) · [验收映射](contracts/acceptance.md)
 
-[后端交接包](docs/SwiftTally-backend-handoff.zip) 包含上述契约与配套业务笔记。当前版本为设计基线，尚未部署 API。
+[后端交接包](docs/SwiftTally-backend-handoff.zip) 包含上述契约与配套业务笔记。交接包是设计基线；仓库内的 Go 后端启动方式见下文。
 
-## 本地运行
+## Go 后端：本地启动与冒烟验证
+
+Go API 和 Worker 的源码位于 `backend/`。以下步骤只启动 API，用于独立测试；Next.js 原型仍使用浏览器本地存储，不会自动连接此 API。
+
+准备 Go 1.27.0 和本机 PostgreSQL。用有建库权限的本机角色创建一个全新的测试库，将下面 DSN 中的角色、密码和端口替换为本机值。不要对已有账务库运行初始迁移。
+
+```bash
+# 在仓库根目录执行
+export ST_DB_DRIVER=postgres
+export ST_DB_DSN='postgres://dev:dev_password@127.0.0.1:5432/swifttally_smoke?sslmode=disable'
+createdb --maintenance-db="${ST_DB_DSN%/*}/postgres?sslmode=disable" swifttally_smoke
+psql "$ST_DB_DSN" -v ON_ERROR_STOP=1 -f backend/migrations/0001_init.sql
+
+cd backend
+go test ./...
+ST_PUBLIC_ADDR=127.0.0.1:18080 ST_INTERNAL_ADDR=127.0.0.1:18081 \
+  ST_SECURE_COOKIE=false go run ./cmd/api
+```
+
+仅在本机 HTTP 测试时关闭 Secure Cookie。开发版验证码会写入 API 终端，不会发送真实邮件；请使用 `example.com` 测试邮箱。此流程不需要启动 Worker 或配置附件存储。
+
+按 [验收映射](contracts/acceptance.md) 的 T15 验证：调用 `POST /api/v1/auth/challenges` 获取 `challenge_id`，把终端验证码提交到 `POST /api/v1/auth/verify`。保留会话 Cookie；后续写请求带 `X-CSRF-Token` 和 `Idempotency-Key`。在返回的 `default_book_id` 下创建 100 元期初余额的普通账户，选用默认「餐饮」分类，提交 26 元支出，再用同一幂等键和相同请求正文重发三次。通过标准是四次返回同一流水 ID、账本仅一条流水、余额为 74 元。
+
+**实测（Go 1.27.0、PostgreSQL 19.0 beta）**：初始迁移、`go test ./...`、验证码登录均通过。测试账户创建时需显式传入 `limit_minor: 0`、`outstanding_minor: 0`、`frozen_minor: 0` 和 `revolving: false`，否则省略字段可能触发数据库非空约束。首次记账和三次重发均返回 `409 IN_PROGRESS`；流水仍为 0 条，余额仍为 100 元。因此 T15 未通过，不能把「没有扣款」当作「只扣了一次」。
+
+## 本地运行（前端原型）
 
 开发环境使用 Node.js 24 和 npm 11。
 
@@ -61,4 +86,4 @@ Playwright 默认使用本机 Chrome，在 3000 端口启动或复用开发服�
 - `lib/csv.ts` 处理通用 CSV 映射、预览、重复识别与批次回退。导入不包含期初、预算和周期账单。新建账户的期初保持未知，需自行核对。
 - `lib/forecast.ts` 处理发薪日期、三档试算与逐期余额。每期假设发薪后再发生支出，最低点取下个发薪日前一天。电脑样例使用独立参数，新目标使用手填假设。未来 30 天现金图仅扣除已登记待缴项。
 - `components/App.tsx` 管理前端路由和本机状态。双人角色、确认与结算在同一设备演练。栗子按本地关键词解析常见句式，写入前需核对。
-- 真实邮箱登录、双人邀请与权限、数据库与跨设备同步、附件服务、系统推送、外部模型和 MCP 服务尚未接入。没有资金代扣或划拨。完整的逐日多目标预测、私账与共同扣款关联、离线同步队列和异常恢复仍需后续实现。
+- 此前端原型未接入真实邮箱登录、双人邀请与权限、数据库与跨设备同步、附件服务、系统推送、外部模型或 MCP 服务。没有资金代扣或划拨。完整的逐日多目标预测、私账与共同扣款关联、离线同步队列和异常恢复仍需后续实现。
