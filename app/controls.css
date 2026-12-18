@@ -1,0 +1,611 @@
+/* Retain native controls for keyboard, type-ahead and form submission. */
+:root {
+  --down: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='12' fill='%23e4f3ea'/%3E%3Cpath d='m8 10 4 4 4-4' fill='none' stroke='%23116653' stroke-width='2.2' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+select,
+.editor select {
+  appearance: none;
+  background: white var(--down) no-repeat right 9px center / 24px;
+  padding-right: 39px;
+  text-overflow: ellipsis;
+}
+select,
+.dateTrigger {
+  border-radius: 15px;
+  border: 1px solid #d5e4db;
+  box-shadow: 0 2px 0 #26473409;
+  transition:
+    border-color 0.18s,
+    box-shadow 0.18s;
+}
+select:hover,
+.dateTrigger:hover,
+select:focus,
+.dateTrigger[aria-expanded='true'] {
+  border-color: #73ac94;
+  box-shadow: 0 0 0 3px #b4e1c64d;
+}
+select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+details summary::after {
+  content: '';
+  flex: 0 0 24px;
+  height: 24px;
+  margin-left: auto;
+  background: var(--down) center / contain no-repeat;
+}
+details summary::after,
+.editor [aria-expanded] svg,
+.bookname svg:last-child {
+  transition: transform 0.2s ease-out;
+}
+details[open] > summary::after,
+.editor [aria-expanded='true'] svg:last-child {
+  transform: rotate(180deg);
+}
+@supports (appearance: base-select) {
+  select,
+  .editor select,
+  select::picker(select) {
+    appearance: base-select;
+  }
+  select,
+  .editor select {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-right: 9px;
+    background-image: none;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  select::picker-icon {
+    content: '';
+    flex: 0 0 24px;
+    height: 24px;
+    margin-left: auto;
+    background: var(--down) center / contain no-repeat;
+    transition: transform 0.2s ease-out;
+  }
+  select:open::picker-icon {
+    transform: rotate(180deg);
+  }
+  select::picker(select) {
+    margin-block: 6px;
+    padding: 6px;
+    background: #fffef9;
+    border: 1px solid #d5e4db;
+    border-radius: 18px;
+    box-shadow:
+      0 10px 32px #244c3824,
+      0 2px 5px #244c3810;
+    max-height: min(45dvh, 310px);
+    max-width: calc(100vw - 20px);
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: #a4cdb9 transparent;
+  }
+  select option {
+    min-height: 42px;
+    padding: 8px 12px;
+    margin: 2px 0;
+    border-radius: 12px;
+    white-space: normal;
+    gap: 12px;
+    color: var(--ink);
+    cursor: pointer;
+  }
+  select option::checkmark {
+    order: 1;
+    margin-left: auto;
+    font-weight: bold;
+    color: var(--brand);
+  }
+  @media (forced-colors: none) {
+    body:has(.shell[data-decorations='true']) select option:checked::checkmark {
+      content: '';
+      width: 18px;
+      height: 18px;
+      flex-shrink: 0;
+      background: url('/paw.svg') center / contain no-repeat;
+      transform: rotate(14deg);
+    }
+  }
+  select option:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+  select option:is(:hover, :focus-visible):enabled:not(:checked) {
+    background: #fff0d8;
+    outline-offset: -2px;
+  }
+  select option:checked {
+    color: var(--brand);
+    font-weight: 650;
+    background: var(--pale);
+  }
+}
+
+.bookname svg:last-child,
+.dateTrigger > svg:last-child,
+.editor .link[aria-expanded] svg {
+  padding: 4px;
+  border-radius: 50%;
+  width: 24px;
+  height: 24px;
+  color: var(--brand);
+  background: #e4f3ea;
+}
+.bookname:hover svg:last-child {
+  transform: translateY(2px);
+}
+.month .icon,
+.monthValue svg {
+  color: var(--brand);
+}
+.month .icon:hover,
+.monthValue:hover {
+  background: var(--pale);
+}
+.bookChoice .mark {
+  background: #fff3da;
+  color: #975018;
+}
+.bookChoice small {
+  flex-shrink: 0;
+}
+.bookChoice > svg:last-child {
+  width: 24px;
+  height: 24px;
+  padding: 4px;
+  border-radius: 50%;
+  color: white;
+  background: var(--brand);
+}
+input.preferenceSwitch[type='checkbox'] {
+  appearance: none;
+  width: 52px;
+  height: 30px;
+  border-radius: 20px;
+  padding: 3px;
+  background: #d6dfd8;
+  box-shadow: inset 0 1px 3px #1539251c;
+  transition: background-color 0.2s;
+}
+.preferenceSwitch::after {
+  content: '';
+  display: block;
+  border-radius: 50%;
+  width: 24px;
+  height: 24px;
+  background: white;
+  box-shadow: 0 2px 4px #173e2a26;
+  transition: transform 0.23s cubic-bezier(0.25, 1.4, 0.5, 1);
+}
+input.preferenceSwitch[type='checkbox']:checked {
+  background: var(--brand);
+}
+.preferenceSwitch:checked::after {
+  transform: translateX(22px);
+  background: #fffbef
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath fill='%23dd8156' d='M10 17C8 15 2 11 2 7a4.5 4.5 0 0 1 8-2.6A4.5 4.5 0 0 1 18 7c0 4-6 8-8 10'/%3E%3C/svg%3E")
+    center / 15px no-repeat;
+}
+label:has(.preferenceSwitch) {
+  min-height: 44px;
+  cursor: pointer;
+}
+
+/* Calendar paper, binding and peeking mascot */
+.dateTrigger {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 7px 9px 7px 12px;
+  background: white;
+  min-height: 46px;
+  font-weight: 550;
+  font-size: 0.95rem;
+  color: var(--ink);
+  width: 100%;
+}
+.dateTrigger > svg:first-child {
+  color: var(--brand);
+}
+.dateTrigger > svg:last-child {
+  margin-left: auto;
+}
+.dateTrigger span {
+  line-height: 1.3;
+  overflow-wrap: normal;
+}
+.editor .dateTrigger {
+  font-size: 0.9rem;
+}
+dialog.compact {
+  width: min(440px, 100%);
+}
+.paperCalendar {
+  margin-top: 14px;
+  background: white;
+  border: 1px solid #d9e7dd;
+  border-radius: 22px;
+  box-shadow: 0 4px 0 #e4ebde;
+}
+.paperCalendar:has(.calendarCat) {
+  margin-top: 38px;
+}
+.paperHeader {
+  display: flex;
+  position: relative;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  background: #d9f0e3;
+  border-radius: 21px 21px 0 0;
+  color: #185442;
+  font-weight: 720;
+  font-size: 1.125rem;
+}
+.paperHeader:before,
+.paperHeader:after {
+  content: '';
+  position: absolute;
+  top: -9px;
+  left: 17%;
+  width: 10px;
+  height: 21px;
+  border-radius: 10px;
+  background: #fac177;
+  border: 2px solid #885638;
+  box-shadow:
+    inset 2px 2px #ffdf9f,
+    0 2px #24573b1a;
+}
+.paperHeader:after {
+  left: auto;
+  right: 17%;
+}
+.paperHeader .icon {
+  background: #ffffffbf;
+  border-radius: 50%;
+  box-shadow: 0 2px 0 #28694e12;
+}
+.paperHeader .icon:hover:enabled {
+  background: white;
+}
+.paperHeader div > button,
+.quickDate {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 14px;
+  padding: 0 12px;
+}
+.paperHeader div > button:hover {
+  background: #ffffff70;
+}
+.calendarCat {
+  position: absolute;
+  width: 96px;
+  left: 50%;
+  transform: translateX(-50%);
+  top: -43px;
+  pointer-events: none;
+}
+.calendarCat > svg:first-child,
+.calendarCat > svg:last-child {
+  position: absolute;
+  color: #e79d3d;
+  left: 0;
+  top: 21px;
+}
+.calendarCat > svg:last-child {
+  left: auto;
+  right: 3px;
+  top: 12px;
+}
+.calendarCat > svg:nth-child(2) {
+  width: 62px;
+  margin: auto;
+  transform: rotate(-6deg);
+}
+.calendarDays,
+.monthGrid {
+  display: grid;
+  text-align: center;
+  gap: 4px;
+  padding: 12px;
+}
+.calendarDays {
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+/* Keep navigation in place when the number of weeks changes. */
+.compact .calendarDays {
+  grid-template-rows: auto;
+  grid-auto-rows: 1fr;
+  height: 302px;
+}
+.compact .calendarDays > button {
+  min-height: 0;
+}
+.calendarDays > small {
+  font-size: 0.85rem;
+  font-weight: 600;
+  padding: 3px 0 6px;
+}
+.calendarDays > small:nth-child(n + 6) {
+  color: #ac5d34;
+}
+.calendarDays > button {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  justify-content: center;
+  align-items: center;
+  line-height: 1;
+  font-weight: 590;
+  border-radius: 14px;
+  min-height: 44px;
+}
+.dayNumber {
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  width: min(100%, 39px);
+  height: 38px;
+  position: relative;
+}
+.calendarDays button:disabled {
+  opacity: 0.32;
+}
+.calendarDays button[aria-current] .dayNumber,
+.monthGrid [aria-current] {
+  color: var(--brand);
+  background: #e7f6ed;
+  box-shadow: inset 0 0 0 1.5px #88c7a8;
+}
+.calendarDays button[aria-current] .dayNumber:after {
+  content: '';
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  bottom: 3px;
+  border-radius: 50%;
+  background: #e69940;
+}
+.calendarDays button[aria-pressed='true'] .dayNumber,
+.monthGrid [aria-pressed='true'] {
+  background: var(--brand);
+  color: white;
+  box-shadow: 0 3px 0 #0c4c3b26;
+}
+.paperCalendar[data-cat='true'] [aria-pressed='true'] .dayNumber:before {
+  content: '';
+  position: absolute;
+  width: 84%;
+  height: 15px;
+  top: -4px;
+  background: var(--brand);
+  clip-path: polygon(
+    0 90%,
+    1% 8%,
+    5% 0,
+    10% 0,
+    42% 50%,
+    58% 50%,
+    90% 0,
+    95% 0,
+    99% 8%,
+    100% 90%,
+    80% 55%,
+    20% 55%
+  );
+}
+@media (hover: hover) {
+  .calendarDays button:enabled:hover:not([aria-pressed='true']) .dayNumber,
+  .monthGrid button:enabled:hover:not([aria-pressed='true']) {
+    background: #ffedce;
+    color: #7d451a;
+  }
+}
+.monthGrid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 14px;
+}
+.monthGrid button {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  align-items: center;
+  border-radius: 16px;
+  background: var(--cream);
+  font-weight: 620;
+  min-height: 62px;
+}
+.monthGrid svg {
+  color: #368368;
+}
+.monthGrid button:nth-child(3n + 1) svg {
+  color: #477ba4;
+}
+.monthGrid button:nth-child(3n + 2) svg {
+  color: #c65c43;
+}
+.monthGrid button[aria-pressed='true'] svg {
+  color: #ffdc96;
+}
+.dateActions,
+.clockRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0 0;
+}
+.quickDate {
+  background: #e3f2e8;
+  color: var(--brand);
+  font-size: 0.92rem;
+  font-weight: 650;
+  padding-inline: 18px;
+  border-radius: 16px;
+}
+.quickDate:enabled:hover {
+  background: #cde7d8;
+}
+.clockRow {
+  padding-top: 14px;
+  border-top: 1px dashed #cfdacc;
+  margin: 14px 0;
+  font-weight: 650;
+}
+.clockRow select {
+  width: 82px;
+}
+.clockRow span {
+  margin-right: auto;
+}
+.ledgerCalendar {
+  container-type: inline-size;
+}
+.ledgerCalendar .calendarDays > button {
+  min-height: 72px;
+  background: #fafaf4;
+  gap: 2px;
+}
+.ledgerCalendar .calendarDays [aria-pressed='true'] {
+  background: #e0f2e8;
+}
+.calendarDays button small {
+  color: #a84c34;
+  font-size: 0.85rem;
+  line-height: 1.25;
+  height: 1.25em;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.calendarDays button .dayIncome {
+  color: var(--brand);
+}
+.dueDot {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #e9a142;
+  right: 7%;
+  top: 8px;
+  box-shadow: 0 0 0 1.5px white;
+}
+@container (max-width:540px) {
+  .ledgerCalendar .calendarDays {
+    padding: 7px;
+    gap: 3px;
+  }
+  .ledgerCalendar .calendarDays > button {
+    min-height: 60px;
+    border-radius: 10px;
+  }
+  .ledgerCalendar .dayNumber {
+    width: min(100%, 33px);
+    height: 32px;
+    font-size: 0.9rem;
+    border-radius: 12px;
+  }
+  .calendarDays button small {
+    font-size: clamp(0.625rem, 2.9cqi, 0.8rem);
+  }
+}
+@media (max-width: 480px) {
+  .dateTrigger {
+    padding-inline: 8px;
+    gap: 5px;
+    font-size: 0.88rem;
+  }
+  .dateTrigger > svg:last-child {
+    width: 20px;
+    height: 20px;
+    padding: 3px;
+  }
+  .dateTrigger > svg:first-child {
+    width: 19px;
+  }
+  .calendarDays {
+    padding: 8px;
+    gap: 2px;
+  }
+  .compact .calendarDays {
+    height: 282px;
+  }
+  .paperHeader {
+    padding: 7px 8px;
+  }
+  .monthGrid button {
+    min-height: 56px;
+  }
+  .monthGrid {
+    gap: 6px;
+    padding: 10px;
+  }
+}
+@media (max-width: 374px) {
+  .dateTrigger > svg:last-child {
+    display: none;
+  }
+  .editor .dateTrigger,
+  .dateTrigger {
+    font-size: 0.8rem;
+  }
+  .quickDate {
+    padding: 0 12px;
+  }
+  .clockRow {
+    gap: 5px;
+    font-size: 0.875rem;
+  }
+  .clockRow select {
+    width: 72px;
+    padding-inline: 8px;
+  }
+  .monthGrid button {
+    gap: 4px;
+    font-size: 0.89rem;
+  }
+  .monthGrid svg {
+    width: 20px;
+  }
+}
+@media (max-height: 700px) {
+  .compact .calendarDays {
+    gap: 1px;
+    padding-block: 4px;
+    height: 250px;
+  }
+  .compact .dayNumber {
+    height: 32px;
+  }
+  .compact .clockRow {
+    margin-block: 8px;
+    padding-top: 8px;
+  }
+}
+@media (forced-colors: active) {
+  input.preferenceSwitch[type='checkbox'],
+  select {
+    appearance: auto;
+  }
+  .preferenceSwitch::after {
+    display: none;
+  }
+  .calendarDays button[aria-pressed='true'],
+  .monthGrid button[aria-pressed='true'] {
+    outline: 2px solid Highlight;
+  }
+}

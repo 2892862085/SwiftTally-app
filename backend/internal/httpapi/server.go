@@ -35,8 +35,8 @@ func NewServer(ledger *service.Ledger, auth *service.Auth, db *store.DB, secure 
 // Register 注册全部路由。
 func (s *Server) Register(rt *Router) {
 	// ---- 登录与偏好（7）----
-	rt.Handle("POST", "/api/v1/auth/challenges", s.sendLoginCode)
-	rt.Handle("POST", "/api/v1/auth/verify", s.verifyLogin)
+	rt.Handle("POST", "/api/v1/auth/register", s.passwordAuth(true))
+	rt.Handle("POST", "/api/v1/auth/login", s.passwordAuth(false))
 	rt.Handle("GET", "/api/v1/session", s.getSession)
 	rt.Handle("DELETE", "/api/v1/session", s.logout)
 	rt.Handle("GET", "/api/v1/me/settings", s.getSettings)
@@ -254,15 +254,45 @@ func checkCSRF(r *http.Request, expected string) *domain.AppError {
 	if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
 		return domain.NewError(domain.CodeSessionExpired, "防伪令牌无效，请刷新页面")
 	}
-	// 校验来源
+	return checkOrigin(r)
+}
+
+func checkOrigin(r *http.Request) *domain.AppError {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		origin = r.Header.Get("Referer")
 	}
-	if origin != "" && !sameOrigin(origin, r.Host) {
+	if origin != "" && !sameOrigin(origin, requestHost(r)) {
 		return domain.NewError(domain.CodeScopeDenied, "请求来源不被允许")
 	}
 	return nil
+}
+
+// requestHost 返回用于来源校验的主机名。
+//
+// 契约要求前后端同域反向代理（「同域反向代理简化站内 Cookie」），
+// 此时 r.Host 是代理自己的地址，必须按转发后的主机名比较，否则所有变更请求都会被判来源不符。
+// 只信任来自本机回环的代理，避免客户端伪造该头绕过来源校验。
+func requestHost(r *http.Request) string {
+	if fwd := r.Header.Get("X-Forwarded-Host"); fwd != "" && isLoopback(r.RemoteAddr) {
+		if i := strings.IndexByte(fwd, ','); i >= 0 {
+			fwd = fwd[:i]
+		}
+		if fwd = strings.TrimSpace(fwd); fwd != "" {
+			return fwd
+		}
+	}
+	return r.Host
+}
+
+// isLoopback 判断直连方是否为本机回环地址。
+func isLoopback(addr string) bool {
+	host := addr
+	if i := strings.LastIndexByte(host, ':'); i >= 0 {
+		host = host[:i]
+	}
+	host = strings.Trim(host, "[]")
+	return host == "127.0.0.1" || host == "::1" || host == "localhost"
 }
 
 func sameOrigin(origin, host string) bool {

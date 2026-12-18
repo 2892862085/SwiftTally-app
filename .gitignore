@@ -18,3 +18,9 @@ backend/tmp/
 Database/
 Redis/
 *.pid
+
+# 本机联调缓存（便携 PostgreSQL、日志、构建产物）
+.cache/
+
+# 本地工作记录
+.workbuddy/

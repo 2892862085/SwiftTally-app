@@ -146,9 +146,6 @@ details p {
   font-size: 0.92rem;
   color: var(--muted);
 }
-details[open] > summary svg:last-child {
-  transform: rotate(90deg);
-}
 .stack {
   display: flex;
   flex-direction: column;
@@ -385,7 +382,7 @@ details[open] > summary svg:last-child {
 .sidebar .mt-auto .divider {
   margin: -1px 0 10px;
 }
-.localMode {
+.profileButton {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -394,12 +391,6 @@ details[open] > summary svg:last-child {
   color: var(--muted);
   font-size: 0.8rem;
   padding: 0 8px;
-}
-.localMode span {
-  display: flex;
-  align-items: center;
-  color: var(--brand);
-  font-weight: 600;
 }
 .bottomNav {
   display: none;
@@ -440,16 +431,6 @@ details[open] > summary svg:last-child {
   color: var(--muted);
   font-size: 0.83rem;
   margin-left: 6px;
-}
-.demo {
-  background: #f5eedb;
-  color: #846534;
-  border-radius: 8px;
-  padding: 2px 7px;
-  font-size: 0.76rem;
-  font-weight: 600;
-  min-height: 23px;
-  white-space: nowrap;
 }
 .month {
   display: flex;

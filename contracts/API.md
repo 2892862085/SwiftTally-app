@@ -38,7 +38,7 @@
 
 | 权限标记 | 服务端必须验证 |
 | --- | --- |
-| 公开 | 限登录挑战和验证。核对请求来源，限制频率，挑战仅能消费一次 |
+| 公开 | 限注册和登录。核对请求来源，连续输错 5 次密码后暂停登录 10 分钟 |
 | 本人 | 有效站内会话，用户资料、消息、连接、归档只属于当前用户 |
 | 成员 | 当前账本有效成员且资源属于该本。本人草稿、模板、对话再检验所有者 |
 | 个人 | 个人本所有者，贷款、现金、私人关联与附件仅本人访问 |
@@ -48,11 +48,11 @@
 
 ### 身份和请求头
 
-- 登录挑战后调用 `verifyLogin`。由服务端设置 `st_session` Cookie，启用 Secure、HttpOnly、SameSite=Lax。站内请求携带会话，变更附 `X-CSRF-Token`，值取自登录响应或 `getSession`。校验来源。公开登录不要求已有会话。内部委托使用专用 Bearer，不接收浏览器 Cookie。
+- 注册或登录成功后获取会话。由服务端设置 `st_session` Cookie，启用 Secure、HttpOnly、SameSite=Lax。站内请求携带会话，变更附 `X-CSRF-Token`，值取自登录响应或 `getSession`。校验来源。公开登录不要求已有会话。内部委托使用专用 Bearer，不接收浏览器 Cookie。
 - JSON 使用 UTF-8 和 `Content-Type: application/json`。成功响应直接返回指定对象，无额外 data 外层。二进制下载使用 `application/octet-stream`。所有错误是同一 Error 结构。服务端生成跟踪编号，响应头 `X-Request-ID` 与错误体 request_id 对应。
-- 所有非 GET 的 HTTP 操作都带 `Idempotency-Key`，8–96 位英文字母、数字、下划线或短横线。建议随机 UUID。登录前以匿名挑战或受保护的邮箱摘要隔离。此规则不适用于第三方存储的签名 URL 和独立的 MCP 协议。
+- 所有非 GET 的 HTTP 操作都带 `Idempotency-Key`，8–96 位英文字母、数字、下划线或短横线。建议随机 UUID。注册和登录只校验键的格式，重复注册由邮箱唯一约束拦截。此规则不适用于第三方存储的签名 URL 和独立的 MCP 协议。
 - 对标“版本”的操作附 `If-Match: "3"`，使用被改对象的 version。可覆盖配置第一次写入使用 `"0"`。审批用审批版本，分配还款用各期 expected_version，贷款与分期激活用快照 source_version。切勿把 book_seq 当成所有对象的版本。
-- 幂等键按调用主体、连接、账本隔离，同范围内不得跨方法或资源复用。服务端先鉴权，再比较请求方法、路径、查询、版本及规范化正文的摘要。相同键同内容重放原状态码和回执，先于版本冲突判断。不同内容返回 409 KEY_REUSED。并发执行中可返回 409 IN_PROGRESS。命令结果至少保留 30 天，离线超窗先人工核对。原始验证码和凭证不得进入日志。
+- 幂等键按调用主体、连接、账本隔离，同范围内不得跨方法或资源复用。服务端先鉴权，再比较请求方法、路径、查询、版本及规范化正文的摘要。相同键同内容重放原状态码和回执，先于版本冲突判断。不同内容返回 409 KEY_REUSED。并发执行中可返回 409 IN_PROGRESS。命令结果至少保留 30 天，离线超窗先人工核对。密码和会话凭证不得进入日志。
 
 ### 数据、分页与事务
 
@@ -81,9 +81,9 @@
 | HTTP | 常见业务码 | 前端动作 |
 | --- | --- | --- |
 | 400 | MALFORMED | 核对必填请求头、JSON 结构及参数格式 |
-| 401 | SESSION_EXPIRED、INVALID_CODE | 重新验证身份，保留未提交内容 |
+| 401 | SESSION_EXPIRED、INVALID_CREDENTIALS | 重新验证身份，保留未提交内容 |
 | 403 / 404 | SCOPE_DENIED、CONSENT_REVOKED / NOT_VISIBLE | 停止请求，清理失权数据。禁止泄露其他账本资源是否存在 |
-| 409 | KEY_REUSED、IN_PROGRESS、VERSION_CONFLICT、DUE_CHANGED、STALE_PLAN | 在途先查单。冲突取最新值，核对后以新键重提变更，不覆盖其他人的修改 |
+| 409 | EMAIL_TAKEN、KEY_REUSED、IN_PROGRESS、VERSION_CONFLICT、DUE_CHANGED、STALE_PLAN | 在途先查单。冲突取最新值，核对后以新键重提变更，不覆盖其他人的修改 |
 | 422 | VALIDATION_FAILED、SPLIT_MISMATCH、REFUND_TOO_LARGE、REPAYMENT_MISMATCH | 在对应字段显示错误及允许上限，保留其他输入 |
 | 429 / 503 | RATE_LIMITED / TEMPORARY | 等待 Retry-After 指定秒数，写操作先查状态并沿用原键 |
 
@@ -95,8 +95,8 @@
 
 | 方法与路径 | 操作 / 权限 | 功能和约束 | 参数 → 成功返回 |
 | --- | --- | --- | --- |
-| `POST /api/v1/auth/challenges` | **发送登录验证码**<br>`sendLoginCode` · 公开 | 相同身份返回同形响应，限时、限次。验证码只经邮件送达。 | 体 `SendLoginCodeInput` → `202 Challenge` |
-| `POST /api/v1/auth/verify` | **验证邮箱并登录**<br>`verifyLogin` · 公开 | 挑战单次使用。首次登录原子创建个人本、日常钱包与默认分类。重复验证不得重复建本。 异常 `401 INVALID_CODE` | 体 `VerifyLoginInput` → `200 Session` |
+| `POST /api/v1/auth/register` | **注册并登录**<br>`register` · 公开 | 原子创建个人本、日常钱包和默认分类，重复邮箱返回 409 EMAIL_TAKEN | 体 Credentials → 201 Session |
+| `POST /api/v1/auth/login` | **邮箱密码登录**<br>`login` · 公开 | 邮箱或密码错误返回 401 INVALID_CREDENTIALS | 体 Credentials → 200 Session |
 | `GET /api/v1/session` | **读取当前会话**<br>`getSession` · 本人 | 刷新页面获取用户、默认账本和当前防伪令牌。 | 无额外参数 → `200 Session` |
 | `DELETE /api/v1/session` | **退出当前设备**<br>`logout` · 本人 | 使会话失效并清除 Cookie，前端清除当前用户缓存。 | 无额外参数 → `200 Ack` |
 | `GET /api/v1/me/settings` | **读取个人偏好**<br>`getSettings` · 本人 | 获取金额遮挡、提醒、AI 和离线设置。 | 无额外参数 → `200 Settings` |
@@ -346,7 +346,7 @@ CSV 默认由浏览器解码映射为行，失败和疑似重复逐条返回。
 
 | 用例 | 调用顺序与关键结果 |
 | --- | --- |
-| 初次登录 | sendLoginCode 获取 challenge_id → verifyLogin 取会话、csrf_token、default_book_id → listBooks → getBook 保存 book_seq。刷新页面先 getSession |
+| 初次登录 | register 或 login 取会话、csrf_token、default_book_id → listBooks → getBook 保存 book_seq。刷新页面先 getSession |
 | 快记 | listAccounts 和 listCategories 取 ID → postEntry 传 account_id 及 category_id 或 new_category → 保存返回 id 与 version → listEntries、getBudget 和 spendingReport 核对。取消或失败不创建分类 |
 | 更正、退款与断网重试 | getEntry 取 version → reviseEntry 或 refundEntry 传 If-Match → 若请求超时调用 queryRequest 查原键，成功后按 resource_id 读正式资源。保持请求键直到状态确定。pullChanges 用 next_after 补拉 |
 | 还款与恢复额度 | createAccount 建普通账户、借贷账户 → setBillingRule → postEntry 借入或刷卡 → listStatements → listDues 取 ID 和版本 → postEntry 的 repayment 分配各期 → getDue、getAccount、getDebtTotals 核对金额。还本不计消费，利费首次确认才计费用 |
@@ -735,7 +735,7 @@ CSV 默认由浏览器解码映射为行，失败和疑似重复逐条返回。
 | n / pos / bool | 非负整数、正整数、布尔值 |
 | str / name / short / text | 非空字符串，最长分别为 128、48、32、2000 个字符 |
 | date / time / month / day / hm | 日期、带偏移时间戳、月份、1–31 的日号、24 小时制 HH:mm |
-| token / cursor / mail / code / url / path | 不透明令牌、分页游标、邮箱、6 位数字验证码、URI、站内草稿路径 |
+| token / cursor / mail / url / path | 不透明令牌、分页游标、邮箱、URI、站内草稿路径 |
 | cur / rate / window / limit | CNY、年利率小数文本、3 或 6 或 12 或 all 的字符串、1–100 页大小 |
 | scopeName / image_mime | 见 MCP 工具权限列。附件支持 image/jpeg、image/png、image/webp |
 | Page 结尾 | items 为去掉 Page 的对象数组，末页省略 next_cursor。无需生成第二套分页信封 |
@@ -783,7 +783,7 @@ CSV 默认由浏览器解码映射为行，失败和疑似重复逐条返回。
 | **CashDay** | `date:date`、`income_minor:amt`、`payments_minor:amt`、`free_minor?:delta`、`below_floor:bool` | — |
 | **CashSeries** | `days:*CashDay`、`lowest_on?:date`、`lowest_minor?:delta`、`missing:*str` | — |
 | **Category** | `id:id`、`name:name`、`direction:income/expense`、`parent_id?:id`、`icon?:str`、`rank:n`、`archived:bool`、`version:pos` | — |
-| **Challenge** | `challenge_id:id`、`expires_at:time`、`retry_after_seconds:n` | — |
+| **Credentials** | `email:mail`、`password:string` | 密码为 8 至 128 个字符，注册时不能全为空白 |
 | **Change** | `seq:pos`、`resource:str`、`resource_id:id`、`action:upsert/remove/invalidate`、`version:n` | — |
 | **ChangeLoanInput** | `preview_id:id`、`reason:text` | — |
 | **Changes** | `items:*Change`、`next_after:n`、`has_more:bool` | next_after 是服务端已扫描位置，可能跨过本人无权查看的事件。 |
@@ -893,7 +893,7 @@ CSV 默认由浏览器解码映射为行，失败和疑似重复逐条返回。
 | --- | --- | --- |
 | **PaymentPart** | `due_id:id`、`expected_version:pos`、`principal_minor:amt`、`interest_minor:amt`、`fee_minor:amt` | 指定一期的实际分配。四舍五入前禁止二进制浮点记账。 |
 | **Period** | `start:date`、`end_exclusive:date`、`close_date:date`、`due_date:date`、`reminder_dates:*date` | — |
-| **Person** | `id:id`、`display_name:name`、`avatar_url?:url` | — |
+| **Person** | `id:id`、`display_name:name`、`email?:mail`、`avatar_url?:url` | — |
 | **PersonalDebt** | `kind:lend/collect/borrow_personal/return_personal`、`amount_minor:money`、`currency:cur`、`occurred_at:time`、`note?:text`、`tags?:*short`、`attachment_ids?:*id`、`account_id:id`、`counterparty:str`、`origin_id?:id` | 私人借出、收回、借入与归还。收回和归还必传原单。 |
 | **Plan** | `id:id`、`goal_id:id`、`mode:easy/on_time/early`、`version:pos`、`input_version:str`、`status:simulated/active/stale/superseded`、`steps:*Step`、`shortfall_minor:amt`、`reaches_on?:date` | — |
 | **Pledge** | `member_id:id`、`amount_minor:amt` | — |
@@ -945,7 +945,6 @@ CSV 默认由浏览器解码映射为行，失败和疑似重复逐条返回。
 | **Scenario** | `mode:easy/on_time/early`、`suggested_minor:amt`、`shortfall_minor:amt`、`reaches_on?:date` | — |
 | **Schedule** | `id:id`、`version:pos`、`active:bool`、`rule:ScheduleInput` | — |
 | **ScheduleInput** | `name:name`、`kind:expense/income/subscription/saving`、`first_due_on:date`、`frequency:once/weekly/monthly/yearly`、`amount_minor:money`、`account_id?:id`、`category_id?:id`、`ends_on?:date`、`lead_days:*n` | 债务提醒由到期表生成，不在这里重复创建。共同本禁止传私人账户。 |
-| **SendLoginCodeInput** | `email:mail` | — |
 | **Session** | `user:Person`、`csrf_token:token`、`expires_at:time`、`default_book_id:id` | Cookie 由服务端下发，JSON 不含 Cookie。 |
 | **SetBudgetInput** | `limit_minor:amt`、`lines:*BudgetSetting` | — |
 | **SetGrantsInput** | `book_id:id`、`scopes:*scopeName`、`expires_at:time` | — |
@@ -981,7 +980,6 @@ CSV 默认由浏览器解码映射为行，失败和疑似重复逐条返回。
 
 | 对象 | 字段或互斥类型 | 说明 |
 | --- | --- | --- |
-| **VerifyLoginInput** | `challenge_id:id`、`code:code` | — |
 | **VisibleBook** | `id:id`、`alias:name`、`currency:cur`、`timezone:str` | — |
 | **VisibleGoal** | `id:id`、`name:name`、`reserved_minor:amt`、`gap_minor?:amt`、`deadline?:date`、`pledged_minor?:amt` | — |
 | **VisibleLine** | `id:id`、`occurred_at:time`、`kind:str`、`amount_minor:money`、`category_id?:id` | — |

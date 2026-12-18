@@ -31,9 +31,9 @@ func (s *Server) getBalances(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 取成员
+	// 取成员（一并带上用户身份 id，前端据此判断哪一行是「我」）
 	memberRows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT m.id, u.display_name FROM members m
+		`SELECT m.id, m.user_id, u.display_name FROM members m
 		   JOIN users u ON u.id = m.user_id
 		  WHERE m.book_id = ? AND m.state = 'active'
 		  ORDER BY m.joined_at, m.id`), c.BookID)
@@ -43,12 +43,12 @@ func (s *Server) getBalances(w http.ResponseWriter, r *http.Request) {
 	}
 	defer memberRows.Close()
 	type memberInfo struct {
-		id, name string
+		id, userID, name string
 	}
 	members := []memberInfo{}
 	for memberRows.Next() {
 		var m memberInfo
-		if err := memberRows.Scan(&m.id, &m.name); err == nil {
+		if err := memberRows.Scan(&m.id, &m.userID, &m.name); err == nil {
 			members = append(members, m)
 		}
 	}
@@ -104,14 +104,15 @@ func (s *Server) getBalances(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 每人净额 = 净垫付 − 净应担 + 已确认转出 − 已确认收到
-	// 注意：转出结算减少应收，收款结算减少应付
+	// 转出结算减少我的净应收（把负数拉回 0），收款结算减少我的净应收（把正数拉回 0）。
 	balances := []map[string]any{}
 	var total int64
 	for _, m := range members {
-		net := paid[m.id] - share[m.id] - sent[m.id] + received[m.id]
+		net := paid[m.id] - share[m.id] + sent[m.id] - received[m.id]
 		total += net
 		balances = append(balances, map[string]any{
 			"member_id":         m.id,
+			"user_id":           m.userID,
 			"member_name":       m.name,
 			"paid_minor":        paid[m.id],
 			"share_minor":       share[m.id],
@@ -440,6 +441,22 @@ func (s *Server) proposeSettlement(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, appErr)
 		return
 	}
+	// 客户端可能传用户身份 id（GET /books 的 members 就是这种），
+	// 而结算存的是成员行 id；先归一，避免同一方向被误判为不一致。
+	toMemberRowID := func(given string) string {
+		if given == "" {
+			return ""
+		}
+		var id string
+		if err := tx.QueryRow(r.Context(),
+			`SELECT id FROM members WHERE book_id = ? AND (id = ? OR user_id = ?)`,
+			c.BookID, given, given).Scan(&id); err == nil {
+			return id
+		}
+		return given
+	}
+	in.FromMember = toMemberRowID(in.FromMember)
+	in.ToMember = toMemberRowID(in.ToMember)
 	if in.FromMember != "" && in.FromMember != fromMember {
 		writeError(w, r, domain.ErrValidation("付款方与当前应付方向不符").
 			WithField("/from_member_id", "DIRECTION", "应付方向已变化"))
@@ -507,7 +524,7 @@ func (s *Server) currentPayable(r *http.Request, tx *store.Tx, c service.Context
 			net[memberID] += v
 		}
 	}
-	// 减已确认结算
+	// 已确认结算：付款方净欠款向 0 回升，收款方净应收向 0 回落
 	srows, err := tx.Query(r.Context(),
 		`SELECT from_member, to_member, amount_minor FROM settlements
 		  WHERE book_id = ? AND state = 'confirmed'`, c.BookID)
@@ -517,8 +534,8 @@ func (s *Server) currentPayable(r *http.Request, tx *store.Tx, c service.Context
 			var from, to string
 			var amount int64
 			if err := srows.Scan(&from, &to, &amount); err == nil {
-				net[from] -= amount
-				net[to] += amount
+				net[from] += amount
+				net[to] -= amount
 			}
 		}
 	}

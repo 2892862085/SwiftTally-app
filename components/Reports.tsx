@@ -10,7 +10,6 @@ import {
   days,
   expenseCats,
   free,
-  id,
   monthOf,
   monthShift,
   movement,
@@ -22,8 +21,11 @@ import {
   type Account,
   type Bill,
 } from '@/lib/ledger'
+import { DateField } from './Calendar'
 import { useApp } from './context'
 import { Add, Bar, Empty, Field, Form, Info, Mark, Modal, More } from './UI'
+import * as api from '@/lib/api'
+import { accountClassOf, toApiTime } from '@/lib/remote'
 export function Accounts() {
   const { book, open, go, money, now } = useApp()
   if (book.shared)
@@ -89,7 +91,7 @@ export function Accounts() {
   )
 }
 export function AccountEditor({ account: a }: { account?: Account }) {
-  const { book, update, close, money, now } = useApp()
+  const { book, close, money, now, index, act } = useApp()
   const [cut, setCut] = useState(now),
     [num, setNum] = useState('')
   const change = sum(
@@ -100,36 +102,47 @@ export function AccountEditor({ account: a }: { account?: Account }) {
   return (
     <Modal title={a ? a.name + ' · 对账' : '添加账户'}>
       <Form
-        onSave={(d) => {
+        onSave={async (d) => {
           const name = a?.name || String(d.get('name')).trim()
           if (!name || (!a && book.accounts.some((x) => x.name === name))) throw Error('账户名称为空或已使用')
           const value = num ? (num.startsWith('-') ? -1 : 1) * cents(num.replace(/^-/, ''), true) : null
           if (a && value === null) throw Error('请填入截止时间的实际余额')
-          if (
-            update(
-              (b) => {
-                if (a) b.accounts.find((x) => x.name === name)!.opening = value! - change
-                else b.accounts.push({ name, kind: String(d.get('kind')), opening: value })
-              },
-              a ? '已更新余额基准' : '已添加账户',
-              true,
+
+          if (a) {
+            // 对账：adjust 由服务端按实际余额倒推基准，不计消费
+            const ok = await act(
+              () =>
+                api.accounts.reconcile(
+                  index.bookId,
+                  index.accountId[a.name],
+                  { mode: 'adjust', actual_minor: value!, at: toApiTime(cut), reason: '余额对账' },
+                  index.accountVersion[a.name] ?? 1,
+                ),
+              '已更新余额基准',
             )
+            if (ok) close()
+            return
+          }
+          const kind = accountClassOf(String(d.get('kind')))
+          const ok = await act(
+            () =>
+              api.accounts.create(index.bookId, {
+                name,
+                class: kind.class,
+                subtype: kind.subtype,
+                include_in_forecast: true,
+                ...(value === null ? {} : { baseline_minor: value, baseline_at: toApiTime(now) }),
+                ...(kind.class !== 'ordinary' ? { limit_minor: 0, revolving: true } : {}),
+              }),
+            '已添加账户',
           )
-            close()
+          if (ok) close()
         }}
         submit={a ? '确认调整期初余额' : '保存账户'}
       >
         {a ? (
           <>
-            <Field title="截止时间">
-              <input
-                type="datetime-local"
-                value={cut}
-                max={now}
-                required
-                onChange={(e) => setCut(e.target.value)}
-              />
-            </Field>
+            <DateField label="截止时间" withTime value={cut} max={now} onChange={setCut} />
             <Info label="期初余额">{a.opening === null ? '待补' : money(a.opening)}</Info>
             <Info label="累计变动">{money(change)}</Info>
             <Info label="推算余额">{n === null ? '未知' : money(n)}</Info>
@@ -259,31 +272,35 @@ export function Budget() {
   )
 }
 export function BudgetEditor() {
-  const { update, book, close, month, money, report: r } = useApp()
+  const { book, close, month, money, report: r, index, act } = useApp()
   const prev = book.budgets[monthShift(month, -1)]
   const [budget, setBudget] = useState(r.budget)
   return (
     <Modal title={month + ' 月度预算'}>
       <Form
-        onSave={(data) => {
+        onSave={async (data) => {
           const total = cents(String(data.get('total')))
           const limits: Record<string, number> = {}
           for (const c of expenseCats) if (data.get(c)) limits[c] = cents(String(data.get(c)), true)
           const over = sum(Object.values(limits), (v) => v) - total
           if (over > 0) throw Error('分类限额合计超过总额 ' + money(over))
-          if (
-            update(
-              (b) => {
-                if (b.shared) b.proposal = { budget: { total, limits }, month }
-                else b.budgets[month] = { total, limits }
-              },
-              book.shared ? '等待对方确认' : '已更新预算',
-              true,
-            )
+
+          const lines = Object.entries(limits)
+            .map(([name, limit]) => ({ category_id: index.categoryId[name], limit_minor: limit }))
+            .filter((l) => !!l.category_id)
+          const ok = await act(
+            () =>
+              api.planning.setBudget(
+                index.bookId,
+                month,
+                { limit_minor: total, lines },
+                index.budgetVersion[month] ?? 0,
+              ),
+            book.shared ? '等待对方确认' : '已更新预算',
           )
-            close()
+          if (ok) close()
         }}
-        submit={book.shared ? '请阿遥确认' : '应用到整月'}
+        submit={book.shared ? '请对方确认' : '应用到整月'}
       >
         {prev && !r.budget && (
           <button type="button" className="link" onClick={() => setBudget(prev)}>
@@ -313,33 +330,32 @@ export function BudgetEditor() {
   )
 }
 export function RuleEditor() {
-  const { update, close, today, month } = useApp()
+  const { close, today, month, index, act } = useApp()
   const [first, setFirst] = useState(today.startsWith(month) ? today : month + '-01'),
     [monthly, setMonthly] = useState(true)
   return (
     <Modal title="添加固定账单">
       <Form
-        onSave={(d) => {
+        onSave={async (d) => {
           const name = String(d.get('name')).trim(),
             amount = cents(String(d.get('amount')))
           if (!name) throw Error('请填写项目')
-          if (
-            update(
-              (b) =>
-                b.rules.push({
-                  name,
-                  id: id(),
-                  amount,
-                  first,
-                  monthly,
-                  category: String(d.get('category')),
-                  skipped: [],
-                }),
-              '已添加待缴账单',
-              true,
-            )
+
+          const categoryId = index.categoryId[String(d.get('category'))]
+          const ok = await act(
+            () =>
+              api.planning.createSchedule(index.bookId, {
+                name,
+                kind: 'expense',
+                frequency: monthly ? 'monthly' : 'once',
+                anchor_day: Number(first.slice(-2)),
+                start_on: first,
+                amount_minor: amount,
+                category_id: categoryId,
+              }),
+            '已添加待缴账单',
           )
-            close()
+          if (ok) close()
         }}
       >
         <Field title="项目">
@@ -355,9 +371,7 @@ export function RuleEditor() {
             ))}
           </select>
         </Field>
-        <Field title="首次日期">
-          <input type="date" required value={first} onChange={(e) => setFirst(e.target.value)} />
-        </Field>
+        <DateField label="首次日期" value={first} onChange={setFirst} />
         <label>
           <input type="checkbox" checked={monthly} onChange={() => setMonthly(!monthly)} /> 每月重复
         </label>
@@ -371,8 +385,10 @@ export function RuleEditor() {
   )
 }
 export function BillEditor({ bill: b }: { bill: Bill }) {
-  const { open, update, close, money, month, report } = useApp()
+  const { open, close, money, report, index, act } = useApp()
   const matches = report.rows.filter((e) => !e.bill && e.kind === '支出' && e.category === b.category)
+  const occId = index.occurrenceId?.[b.key]
+  const occVersion = index.occurrenceVersion?.[b.key] ?? 1
   return (
     <Modal title={b.name}>
       <div className="stack">
@@ -401,17 +417,20 @@ export function BillEditor({ bill: b }: { bill: Bill }) {
                   <button
                     className="link"
                     key={e.id}
-                    onClick={() => {
-                      if (
-                        update(
-                          (book) => {
-                            book.entries.find((r) => r.id === e.id)!.bill = b.key
-                          },
-                          '已关联',
-                          true,
-                        )
+                    onClick={async () => {
+                      if (!occId) throw Error('这一期账单还没在服务端生成，刷新后再试')
+                      const linked = Math.min(e.amount, b.left)
+                      const ok = await act(
+                        () =>
+                          api.planning.matchOccurrence(
+                            index.bookId,
+                            occId,
+                            { entry_id: e.id, amount_minor: linked },
+                            occVersion,
+                          ),
+                        linked < e.amount ? '已关联部分金额，余款继续预留' : '已关联',
                       )
-                        close()
+                      if (ok) close()
                     }}
                   >
                     {e.title} {money(e.amount)}
@@ -421,17 +440,13 @@ export function BillEditor({ bill: b }: { bill: Bill }) {
             )}
             <button
               className="soft"
-              onClick={() => {
-                if (
-                  update(
-                    (book) => {
-                      book.rules.find((r) => r.id === b.id)!.skipped.push(month)
-                    },
-                    '本次已跳过',
-                    true,
-                  )
+              onClick={async () => {
+                if (!occId) throw Error('这一期账单还没在服务端生成，刷新后再试')
+                const ok = await act(
+                  () => api.planning.skipOccurrence(index.bookId, occId, occVersion),
+                  '本次已跳过',
                 )
-                  close()
+                if (ok) close()
               }}
             >
               跳过本次{b.paid ? '余款' : ''}

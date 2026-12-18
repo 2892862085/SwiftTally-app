@@ -1,3 +1,6 @@
+body:has(dialog[open]) {
+  overflow: hidden;
+}
 dialog {
   margin: auto;
   padding: 0;
@@ -159,35 +162,6 @@ dialog[open] {
 .toast button {
   flex-shrink: 0;
 }
-.calendar {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  text-align: center;
-  gap: 2px;
-}
-.calendar button {
-  border-radius: 12px;
-  background: var(--cream);
-  position: relative;
-  min-height: 58px;
-}
-.calendar button[aria-pressed='true'] {
-  background: var(--pale);
-  outline: 1px solid var(--brand);
-}
-.calendar i {
-  width: 6px;
-  height: 6px;
-  position: absolute;
-  right: 5px;
-  top: 7px;
-  background: #e4ae5d;
-  border-radius: 50%;
-}
-.calendar small {
-  display: block;
-  font-size: 0.74rem;
-}
 .chart {
   height: 140px;
   display: flex;
@@ -249,6 +223,9 @@ dialog[open] {
   min-height: 100dvh;
   display: grid;
   place-items: center;
+}
+.start #password {
+  padding-right: 48px;
 }
 .start section {
   max-width: 430px;
@@ -431,7 +408,7 @@ dialog[open] {
   }
 }
 @media (min-width: 768px) and (max-width: 1023px) {
-  dialog:not(.wide) {
+  dialog:not(.wide, .compact) {
     margin: 0 0 0 auto;
     border-radius: 24px 0 0 24px;
     width: 420px;
@@ -474,10 +451,6 @@ dialog[open] {
   }
   .avatar {
     width: 38px;
-  }
-  .demo {
-    font-size: 0.66rem;
-    padding: 2px 4px;
   }
   .bell {
     width: 37px;
@@ -605,9 +578,6 @@ dialog[open] {
     padding-inline: 12px;
     font-size: 0.84rem;
   }
-  .calendar small {
-    font-size: 0.64rem;
-  }
 }
 @media (max-width: 374px) {
   .workspace {
@@ -627,9 +597,6 @@ dialog[open] {
   }
   .topbar .icon {
     width: 31px;
-  }
-  .demo {
-    display: none;
   }
   .bookname {
     font-size: 1rem;
@@ -682,9 +649,6 @@ dialog[open] {
 .sidebar {
   container-type: inline-size;
 }
-.demo {
-  flex-shrink: 0;
-}
 .entrytext .money {
   flex-shrink: 0;
   max-width: 60%;
@@ -707,9 +671,6 @@ dialog[open] {
   .monthValue span span,
   .month .icon {
     display: none;
-  }
-  .topbar .demo {
-    font-size: min(0.72rem, 3.6cqi);
   }
   .dayhead {
     flex-wrap: wrap;
@@ -738,7 +699,7 @@ dialog[open] {
     line-height: 1.3;
     padding-inline: 4px;
   }
-  .localMode {
+  .profileButton {
     flex-direction: column;
   }
   .addButton kbd {

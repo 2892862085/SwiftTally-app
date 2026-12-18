@@ -1,217 +1,222 @@
 import { useState, useEffect } from 'react'
 import { PaperPlaneRight } from '@phosphor-icons/react'
-import { cents, id, saveEntry, shiftDay, sum, type Item } from '@/lib/ledger'
+import * as api from '@/lib/api'
 import { Cat } from './Art'
 import { useApp } from './context'
-import { Empty, More } from './UI'
+import { Empty } from './UI'
+const KIND_LABEL: Record<string, string> = {
+  expense: '支出',
+  income: '收入',
+  transfer: '转账',
+  repayment: '还款',
+}
+const MISSING_LABEL: Record<string, string> = {
+  kind: '类型',
+  amount_minor: '金额',
+  occurred_at: '发生时间',
+  category_id: '分类',
+  account_id: '账户',
+  from_account_id: '转出账户',
+  to_account_id: '转入账户',
+  splits: '分摊',
+  note: '备注',
+}
+const canFillHere = (m: string) => m === 'category_id' || m === 'account_id'
+
 export function Assistant() {
-  const { book, space, go, open, report, money, now, today, update, hidden } = useApp()
-  const [q, setQ] = useState(''),
-    [prompt, setPrompt] = useState(''),
-    [answer, setAnswer] = useState(''),
-    [missing, setMissing] = useState('')
-  const [drafts, setDrafts] = useState<Item[]>([]),
-    [skip, setSkip] = useState<string[]>([])
-  const [switchBook, setSwitchBook] = useState(false)
-  function ask(text: string) {
-    const line = text.trim()
-    if (!line) return
-    const phrase = missing && /^\d/.test(line) ? missing + ' ' + line : line
-    setPrompt(phrase)
-    setQ('')
-    setMissing('')
-    setDrafts([])
-    setSkip([])
-    setSwitchBook(false)
-    if (/删除|删掉|撤销|清空/.test(phrase)) return setAnswer('请进入流水列表，逐笔核对后处理。')
-    if (/预算|还够|还能花|花了多少|费钱|支出多少/.test(phrase))
-      return setAnswer(
-        '本月净支出 ' +
-          money(report.spent) +
-          (report.budget
-            ? '，预算还剩 ' + money(report.remaining) + '，待缴预留 ' + money(report.reserved) + '。'
-            : '，本月尚未设置预算。'),
-      )
-    if (/存够|存钱|目标/.test(phrase)) return setAnswer('请打开目标，选择具体目标和截止日期后试算。')
-    if (!book.shared && /我们|两个人|平摊|AA|共同|情侣/.test(phrase)) {
-      setSwitchBook(true)
-      return setAnswer('这笔涉及两人，请先切换到情侣本核对。')
+  const { book, space, open, index, money, hidden, act, filters } = useApp()
+  const bookId = index.bookId
+  const [q, setQ] = useState(filters.question || '')
+  const [lines, setLines] = useState<{ who: 'me' | 'cat'; text: string }[]>([])
+  const [drafts, setDrafts] = useState<api.AssistantDraft[]>([])
+  const [cats, setCats] = useState<{ id: string; name: string; kind?: string }[]>([])
+  const [fill, setFill] = useState<Record<string, { category_id?: string; account_id?: string }>>({})
+  const [busy, setBusy] = useState(false)
+
+  async function refresh() {
+    try {
+      const p = await api.drafts.list(bookId, { limit: 50 })
+      setDrafts((p.items || []).filter(api.draftOpen))
+      const cs = await api.categories.list(bookId, { limit: 100 })
+      setCats((cs.items || []).map((c) => ({ id: c.id, name: c.name, kind: c.kind })))
+    } catch {
+      // 草稿列表不可用时保留已有内容
     }
-    if (/转给|转了|结算/.test(phrase))
-      return setAnswer('这是礼物、结算还是代付归还？请在对应账本手动选择类型。')
-    const result: Item[] = []
-    const day = /昨/.test(phrase) ? shiftDay(today, -1) : today
-    const time = day + 'T' + (/晚/.test(phrase) ? '18:30' : now.slice(11))
-    for (const part of phrase.replace(/(\d),(?=\d{3})/g, '$1').split(/[，,。；、\n]/)) {
-      const match = part.match(/^(.*?)(\d+(?:\.\d+)?)(.*)$/)
-      if (!match) continue
-      try {
-        const amount = cents(match[2])
-        const title = (match[1] + match[3])
-          .replace(/昨晚|昨天|今天|刚|今晚|两个人|我们|元|块钱?|花了|我付的?|平摊|AA/g, '')
-          .trim()
-        const salary = /工资|薪水|收入/.test(part),
-          repay = /还.*信用卡/.test(part)
-        const category = salary
-          ? '工资'
-          : repay
-            ? ''
-            : /饭|面|奶茶|夜宵|餐|吃|咖啡/.test(part)
-              ? '餐饮'
-              : /地铁|打车|公交/.test(part)
-                ? '交通'
-                : /房租|电费/.test(part)
-                  ? '居住'
-                  : '其他'
-        const accounts = book.accounts.filter((a) => !repay || a.kind !== '信用卡')
-        const account =
-          accounts.find((a) => phrase.includes(a.name)) ||
-          accounts.find((a) => phrase.includes(a.kind)) ||
-          accounts[0]
-        if (repay && !book.accounts.some((a) => a.kind === '信用卡'))
-          return setAnswer('请先在账户管理中添加信用卡。')
-        if (book.shared && (salary || repay)) return setAnswer('收入和信用卡还款请切换到个人本记录。')
-        result.push({
-          id: id(),
-          amount,
-          kind: salary ? '收入' : repay ? '还款' : '支出',
-          category,
-          title: title || category || '还款',
-          account: account?.name || '',
-          to: repay ? book.accounts.find((a) => a.kind === '信用卡')?.name : undefined,
-          source: '栗子',
-          time,
-          status: time > now ? '待发生' : undefined,
-        })
-      } catch {
-        return setAnswer('请检查金额，金额为正数且最多两位小数。')
+  }
+
+  useEffect(() => {
+    refresh()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookId])
+
+  async function ask(text: string) {
+    const line = text.trim()
+    if (!line || busy) return
+    setQ('')
+    setBusy(true)
+    setLines((prev) => [...prev, { who: 'me', text: line }])
+    try {
+      const res = await api.assistant.send(bookId, { text: line })
+      setLines((prev) => [...prev, { who: 'cat', text: res.text }])
+      await refresh()
+    } catch (e) {
+      setLines((prev) => [
+        ...prev,
+        { who: 'cat', text: api.isApiError(e) ? '没听懂：' + e.message : '助手暂时没有回应' },
+      ])
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function confirmOne(d: api.AssistantDraft) {
+    if (!bookId) return
+    const data: Record<string, unknown> = { ...(d.data || {}) }
+    const f = fill[d.id] || {}
+    const missing = d.missing || []
+    const needUpdate = missing.length > 0
+    if (needUpdate) {
+      if (!missing.every(canFillHere)) {
+        setLines((prev) => [
+          ...prev,
+          {
+            who: 'cat',
+            text:
+              '这笔还缺「' +
+              missing.map((m) => MISSING_LABEL[m] || m).join('、') +
+              '」，请在流水页手工记，或点忽略。',
+          },
+        ])
+        return
+      }
+      if (!data.category_id) data.category_id = f.category_id || cats.find((c) => c.kind === 'expense')?.id
+      if (!data.account_id) data.account_id = f.account_id || index.accountId[book.accounts[0]?.name || '']
+      if (!data.category_id || !data.account_id) {
+        setLines((prev) => [...prev, { who: 'cat', text: '请先选好分类和账户，我再帮你入账。' }])
+        return
       }
     }
-    if (!result.length) {
-      setMissing(phrase)
-      return setAnswer('这一笔是多少元？')
-    }
-    if (book.shared && result.length > 1) return setAnswer('共同支出请逐笔核对实付和应担。')
-    setDrafts(result)
-    setAnswer('先核对日期、金额和账户，确认前不会入账。')
+    const ok = await act(async () => {
+      let version = d.version
+      if (needUpdate) {
+        const updated = await api.drafts.update(bookId, d.id, data, version)
+        version = updated.version
+      }
+      await api.drafts.confirm(bookId, d.id, version)
+      return undefined
+    }, '已入账 1 笔')
+    if (ok) await refresh()
   }
-  useEffect(() => {
-    const initial = sessionStorage.getItem('swift:question')
-    if (initial) {
-      sessionStorage.removeItem('swift:question')
-      ask(initial)
-    }
-  }, [])
-  const selected = drafts.filter((d) => !skip.includes(d.id))
+
+  async function discard(d: api.AssistantDraft) {
+    if (!bookId) return
+    const ok = await act(() => api.drafts.remove(bookId, d.id, d.version), '已忽略这笔草稿')
+    if (ok) await refresh()
+  }
+
   if (!space.assistant)
     return <Empty title="栗子助手已关闭" action="使用常用模板" onClick={() => open({ kind: 'templates' })} />
+  const kindOf = (d: api.AssistantDraft) => String(d.data?.kind || 'expense')
   return (
     <section className="card stack">
       <div className="flex items-center gap-3">
         <Cat className="w-13" />
         <div>
           <h2>问栗子</h2>
-          <small>{book.name} · 本地规则解析 · 仅自己可见</small>
+          <small>{book.name} · 服务端规则解析 · 仅自己可见 · 确认前不入账</small>
         </div>
       </div>
-      {!prompt ? (
+      {!lines.length && (
         <>
-          <p>说一句就能起草账单，也可以查这个月还剩多少预算。</p>
-          {(book.shared
-            ? ['我们吃饭 128，我付，AA', '本月支出多少']
-            : ['刚吃了份面 26', '昨晚奶茶 16，夜宵 32', '这个月还能花多少？']
-          ).map((t) => (
-            <button className="choice" key={t} onClick={() => ask(t)}>
+          <p>说一句就能起草账单，比如「午饭花了32元」。也可以问本月预算。</p>
+          {['午饭花了32元', '本月支出多少'].map((t) => (
+            <button className="choice" key={t} onClick={() => ask(t)} disabled={busy}>
               {t}
             </button>
           ))}
         </>
-      ) : (
-        <>
-          <div className="notice">{hidden ? '已隐藏提问' : prompt}</div>
-          <p>{answer}</p>
-          {switchBook ? (
-            <button
-              className="link"
-              onClick={() => {
-                if (space.pair) {
-                  sessionStorage.setItem('swift:question', prompt)
-                  go('assistant', { scope: 'pair' })
-                } else go('together')
-              }}
-            >
-              进入情侣本
-            </button>
-          ) : drafts.length ? (
-            <>
-              {drafts.map((d) => (
-                <div key={d.id} className="between gap-3">
-                  <input
-                    type="checkbox"
-                    aria-label="选择草稿"
-                    checked={!skip.includes(d.id)}
-                    onChange={() =>
-                      setSkip(skip.includes(d.id) ? skip.filter((x) => x !== d.id) : [...skip, d.id])
-                    }
-                  />
-                  <div className="grow">
-                    <b>
-                      {d.title} · {money(d.amount)}
-                    </b>
-                    <small className="block">
-                      {d.time.replace('T', ' ')} · {d.kind} {d.category} · {d.account || '共同本'}
-                      {d.to ? ' → ' + d.to : ''}
-                    </small>
-                  </div>
-                  <button
-                    className="link"
-                    onClick={() => {
-                      open({ kind: 'new', draft: d })
-                      setDrafts(drafts.filter((x) => x.id !== d.id))
-                    }}
-                  >
-                    编辑
-                  </button>
-                </div>
-              ))}
+      )}
+      {lines.map((l, i) => (
+        <div
+          key={i}
+          className={l.who === 'me' ? 'notice' : 'p'}
+          style={l.who === 'me' && hidden ? {} : undefined}
+        >
+          {l.who === 'me' && hidden ? '（已隐藏提问）' : l.text}
+        </div>
+      ))}
+      {drafts.map((d) => {
+        const amount = api.minor(d.data?.amount_minor as number | undefined)
+        const missing = d.missing || []
+        const kind = kindOf(d)
+        const usable = cats.filter((c) => (kind === 'income' ? c.kind !== 'expense' : c.kind !== 'income'))
+        const f = fill[d.id] || {}
+        return (
+          <div
+            key={d.id}
+            className="stack"
+            style={{ borderTop: '1px solid var(--line, #eee)', paddingTop: 10 }}
+          >
+            <div className="between gap-3">
+              <div className="grow">
+                <b>
+                  {api.draftOpen(d) && d.status === 'incomplete' ? '草稿待补齐' : '草稿待确认'} ·{' '}
+                  {KIND_LABEL[kind] || kind} · {money(amount)}
+                </b>
+                <small className="block">
+                  {String(d.data?.occurred_at || '')
+                    .slice(0, 16)
+                    .replace('T', ' ')}
+                  {d.data?.merchant || d.data?.note ? ' · ' + String(d.data?.merchant || d.data?.note) : ''}
+                </small>
+                {missing.length > 0 && (
+                  <small className="block">缺：{missing.map((m) => MISSING_LABEL[m] || m).join('、')}</small>
+                )}
+              </div>
+            </div>
+            {missing.length > 0 && missing.every(canFillHere) && (
+              <div className="flex gap-2">
+                <select
+                  aria-label="草稿账户"
+                  value={f.account_id || ''}
+                  onChange={(e) => setFill({ ...fill, [d.id]: { ...f, account_id: e.target.value } })}
+                >
+                  <option value="">选择账户</option>
+                  {book.accounts.map((a) => (
+                    <option key={a.name} value={index.accountId[a.name] || ''}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="草稿分类"
+                  value={f.category_id || ''}
+                  onChange={(e) => setFill({ ...fill, [d.id]: { ...f, category_id: e.target.value } })}
+                >
+                  <option value="">选择分类</option>
+                  {usable.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <div className="flex gap-2">
               <button
                 className="primary"
-                disabled={hidden || !selected.length || book.archived}
-                onClick={() => {
-                  if (book.shared) {
-                    open({ kind: 'new', draft: selected[0], review: true })
-                    setDrafts([])
-                    setAnswer('请核对共同支出。')
-                    return
-                  }
-                  if (
-                    update(
-                      (b) => selected.forEach((d) => saveEntry(b, d)),
-                      '已确认 ' + selected.length + ' 笔',
-                      true,
-                    )
-                  ) {
-                    setDrafts([])
-                    setAnswer('已提交，可前往流水或待办核对。')
-                  }
-                }}
+                disabled={hidden || book.archived || !missing.every(canFillHere)}
+                onClick={() => confirmOne(d)}
               >
-                {book.shared ? '核对共同支出' : '确认所选 ' + money(sum(selected, (d) => d.amount))}
+                确认入账
               </button>
-            </>
-          ) : (
-            <More
-              onClick={() =>
-                go(
-                  /存钱|目标|存够/.test(prompt) ? 'goals' : /预算|还能花/.test(prompt) ? 'budget' : 'entries',
-                )
-              }
-            >
-              查看依据
-            </More>
-          )}
-        </>
-      )}
+              <button className="link" onClick={() => discard(d)}>
+                忽略
+              </button>
+            </div>
+          </div>
+        )
+      })}
       <form
         className="flex gap-2"
         onSubmit={(e) => {
@@ -225,7 +230,7 @@ export function Assistant() {
           value={q}
           onChange={(e) => setQ(e.target.value)}
         />
-        <button className="primary" aria-label="发送">
+        <button className="primary" aria-label="发送" disabled={busy}>
           <PaperPlaneRight size={19} />
         </button>
       </form>

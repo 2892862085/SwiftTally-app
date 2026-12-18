@@ -11,57 +11,42 @@ import (
 
 // ---- 登录与偏好 ----
 
-func (s *Server) sendLoginCode(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Email string `json:"email"`
+func (s *Server) passwordAuth(register bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if appErr := checkOrigin(r); appErr != nil {
+			writeError(w, r, appErr)
+			return
+		}
+		if appErr := validateIdempotencyKey(r); appErr != nil {
+			writeError(w, r, appErr)
+			return
+		}
+		var in struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		if _, appErr := readBodyInto(r, &in); appErr != nil {
+			writeError(w, r, appErr)
+			return
+		}
+		authenticate, status := s.Auth.Login, http.StatusOK
+		if register {
+			authenticate, status = s.Auth.Register, http.StatusCreated
+		}
+		sess, sessionID, appErr := authenticate(r.Context(), in.Email, in.Password)
+		if appErr != nil {
+			writeError(w, r, appErr)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name: sessionCookieName, Value: sessionID, Path: "/",
+			Expires:  time.Now().Add(s.Auth.SessionTTL),
+			MaxAge:   int(s.Auth.SessionTTL.Seconds()),
+			HttpOnly: true, Secure: s.SecureCookie, SameSite: http.SameSiteLaxMode,
+		})
+		writeJSON(w, status, sess)
 	}
-	if _, appErr := readBodyInto(r, &in); appErr != nil {
-		writeError(w, r, appErr)
-		return
-	}
-	// 登录前以匿名挑战隔离，公开接口仍要求幂等键
-	if appErr := validateIdempotencyKey(r); appErr != nil {
-		writeError(w, r, appErr)
-		return
-	}
-	ch, appErr := s.Auth.SendLoginCode(r.Context(), in.Email)
-	if appErr != nil {
-		writeError(w, r, appErr)
-		return
-	}
-	writeJSON(w, http.StatusAccepted, ch)
-}
-
-func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		ChallengeID string `json:"challenge_id"`
-		Code        string `json:"code"`
-	}
-	if _, appErr := readBodyInto(r, &in); appErr != nil {
-		writeError(w, r, appErr)
-		return
-	}
-	if appErr := validateIdempotencyKey(r); appErr != nil {
-		writeError(w, r, appErr)
-		return
-	}
-	sess, sessionID, appErr := s.Auth.VerifyLogin(r.Context(), in.ChallengeID, in.Code)
-	if appErr != nil {
-		writeError(w, r, appErr)
-		return
-	}
-	// 服务端设置 st_session，启用 Secure、HttpOnly、SameSite=Lax
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    sessionID,
-		Path:     "/",
-		Expires:  time.Now().Add(30 * 24 * time.Hour),
-		MaxAge:   int((30 * 24 * time.Hour).Seconds()),
-		HttpOnly: true,
-		Secure:   s.SecureCookie,
-		SameSite: http.SameSiteLaxMode,
-	})
-	writeJSON(w, http.StatusOK, sess)
 }
 
 func (s *Server) getSession(w http.ResponseWriter, r *http.Request) {

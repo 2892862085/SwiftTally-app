@@ -1,9 +1,9 @@
-'use client'
+﻿'use client'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Bell,
   BookOpenText,
-  CalendarBlank,
+  CalendarHeart,
   CaretDown,
   CaretLeft,
   CaretRight,
@@ -25,9 +25,12 @@ import {
   Wallet,
   X,
 } from '@phosphor-icons/react'
-import { blank, exampleDate, seed, type Scope, type Space } from '@/lib/data'
-import { fmt, monthOf, monthShift, pad, shanghai, summary, type Book } from '@/lib/ledger'
-import { PanelError, useApp, Workspace, type Page, type Panel, type NavOptions } from './context'
+import { type Scope, type Space } from '@/lib/data'
+import { MonthGrid } from './Calendar'
+import { fmt, monthOf, monthShift, shanghai, summary, type Plan } from '@/lib/ledger'
+import * as api from '@/lib/api'
+import { loadBook } from '@/lib/remote'
+import { draftKey, PanelError, useApp, Workspace, type Page, type Panel, type NavOptions } from './context'
 import { Cat, SleepingCat } from './Art'
 import { Modal } from './UI'
 import { Home, Rail } from './Home'
@@ -36,8 +39,9 @@ import { Entries, Detail } from './Entries'
 import { Accounts, AccountEditor, Budget, BudgetEditor, RuleEditor, BillEditor, Insights } from './Reports'
 import { Goals, GoalEditor, GoalDetails, ReserveEditor, Planner } from './Goals'
 import { Assistant } from './Assistant'
-import { Templates, Settings, Start, Inbox, PairEditor, Together, Settle } from './More'
+import { Templates, Settings, Inbox, PairEditor, Together, Settle, JoinPair } from './More'
 import { Importer } from './Csv'
+import { Login } from './Login'
 
 const pages = {
   home: Home,
@@ -48,7 +52,6 @@ const pages = {
   insights: Insights,
   assistant: Assistant,
   inbox: Inbox,
-  start: Start,
   settings: Settings,
   together: Together,
 }
@@ -62,7 +65,6 @@ const labels: Record<Page, string> = {
   assistant: '问栗子',
   inbox: '消息中心',
   settings: '设置',
-  start: '开始记账',
   together: '情侣账本',
 }
 const nav: [Page, typeof House][] = [
@@ -73,7 +75,7 @@ const nav: [Page, typeof House][] = [
   ['goals', Target],
   ['insights', ChartBar],
 ]
-function readRoute() {
+function readRoute(bookKey: string) {
   const [, prefix, key, sub] = location.pathname.split('/')
   const p = prefix === 'b' ? sub : prefix
   const page: Page = p && Object.hasOwn(pages, p) ? (p as Page) : 'home'
@@ -83,36 +85,107 @@ function readRoute() {
       ? key === 'pair'
         ? 'pair'
         : 'personal'
-      : sessionStorage.getItem('swift:book') === 'pair'
+      : sessionStorage.getItem(bookKey) === 'pair'
         ? 'pair'
         : 'personal') as Scope,
     newEntry: p === 'new',
   }
 }
-const storageKey = (demo: boolean) => (demo ? 'swift:trial:v1' : 'swift:local:v1')
-function load(demo: boolean): Space {
-  const stored = localStorage.getItem(storageKey(demo))
-  return stored ? JSON.parse(stored) : demo ? seed() : blank()
+function Loading() {
+  return (
+    <div className="skeleton" aria-label="正在加载账本">
+      <div />
+      <div />
+    </div>
+  )
 }
-type Toast = { message: string; undo?: Space; version?: number }
+
 export default function App() {
-  const [demo, setDemo] = useState(true),
-    [space, setSpace] = useState<Space>()
+  const [session, setSession] = useState<api.Session | null>()
+  const [notice, setNotice] = useState('')
+  const channel = useRef<BroadcastChannel | null>(null)
+
+  function accept(value: api.Session | null, message = '') {
+    api.setCsrf(value?.csrf_token || '')
+    setSession(value)
+    setNotice(message)
+  }
+
+  useEffect(() => {
+    let active = true
+    api.auth.getSession().then(
+      (value) => {
+        if (active) accept(value)
+      },
+      (err) => {
+        if (active)
+          accept(null, api.isApiError(err) && err.status === 401 ? '' : '暂时无法连接服务器，请稍后重试')
+      },
+    )
+    const expired = () => accept(null, '会话已过期，请重新登录')
+    window.addEventListener('swift:expired', expired)
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel.current = new BroadcastChannel('swift:session')
+      channel.current.onmessage = () => window.location.reload()
+    }
+    return () => {
+      active = false
+      window.removeEventListener('swift:expired', expired)
+      channel.current?.close()
+    }
+  }, [])
+
+  if (session === undefined) return <Loading />
+  if (!session)
+    return (
+      <Login
+        notice={notice}
+        onSuccess={(value) => {
+          accept(value)
+          channel.current?.postMessage('login')
+        }}
+      />
+    )
+  return (
+    <Account
+      key={session.user.id}
+      session={session}
+      onLogout={() => {
+        history.replaceState({}, '', '/')
+        accept(null)
+        channel.current?.postMessage('logout')
+      }}
+    />
+  )
+}
+
+type LoadedBook = Awaited<ReturnType<typeof loadBook>>
+type Books = { personal: LoadedBook; pair?: LoadedBook }
+
+function Account({ session, onLogout }: { session: api.Session; onLogout: () => void }) {
+  const user = session.user
+  const [books, setBooks] = useState<Books>()
+  const [plans, setPlans] = useState<Record<string, Plan>>({})
+  const [settings, setSettings] = useState<api.Settings>()
+  const [decorations, setDecorations] = useState(true)
   const [key, setKey] = useState<Scope>('personal'),
     [page, setPage] = useState<Page>('home')
   const [filters, setFilters] = useState<NavOptions>({}),
     [panel, setPanel] = useState<Panel | null>(null)
-  const [hidden, setHidden] = useState(false),
-    [month, setMonth] = useState(''),
-    [clock, setClock] = useState('')
-  const [toast, setToast] = useState<Toast>(),
+  const [month, setMonth] = useState(() => monthOf(shanghai())),
+    [clock, setClock] = useState(shanghai)
+  const [toast, setToast] = useState<string>(),
     [problem, setProblem] = useState('')
-  const [fatal, setFatal] = useState(false)
-  const latest = useRef(space)
-  const today = demo ? exampleDate : clock.slice(0, 10)
-  const scope = key === 'pair' && space?.pair ? 'pair' : 'personal'
-  const now = demo ? today + 'T' + (clock.slice(11) < '18:30' ? '18:30' : clock.slice(11)) : clock
-  const book = space?.[scope]
+  const today = clock.slice(0, 10)
+  const scope = key === 'pair' && books?.pair ? 'pair' : 'personal'
+  const current = books?.[scope]
+  const book = current?.book
+  const hidden = settings?.hide_amounts ?? true
+  const bookKey = 'swift:book:' + user.id
+  const decorationsKey = 'swift:decorations:' + user.id
+  const monthRef = useRef(month)
+  monthRef.current = month
+
   const close = useCallback(() => {
     setProblem('')
     setPanel(null)
@@ -133,13 +206,13 @@ export default function App() {
     setProblem('')
     setPanel(p)
   }
-  const notify = (message: string) => setToast({ message })
+  const notify = (message: string) => setToast(message)
   function go(next: Page, opts: NavOptions = {}) {
     const target = opts.scope || scope
-    const url = ['settings', 'start', 'inbox'].includes(next)
+    const url = ['settings', 'inbox'].includes(next)
       ? '/' + next
       : '/b/' + target + (next === 'home' ? '' : '/' + next)
-    sessionStorage.setItem('swift:book', target)
+    sessionStorage.setItem(bookKey, target)
     if (url !== location.pathname) history.pushState({}, '', url)
     if (target !== scope) setToast(undefined)
     setKey(target)
@@ -150,74 +223,118 @@ export default function App() {
     if (opts.month) setMonth(opts.month)
     window.scrollTo(0, 0)
   }
-  function enter(trial: boolean, initial?: Space) {
-    try {
-      if (initial) localStorage.setItem(storageKey(trial), JSON.stringify(initial))
-      const value = initial || load(trial)
-      localStorage.setItem('swift:mode', trial ? 'demo' : 'local')
-      setSpace(value)
-      latest.current = value
-      setDemo(trial)
-      setMonth(monthOf(trial ? exampleDate : shanghai()))
-      setToast(undefined)
-      go('home', { scope: 'personal' })
-    } catch {
-      setProblem('无法保存到浏览器，请检查存储权限或空间。')
-    }
-  }
-  function update(fn: (b: Book, s: Space) => void, message?: string, undo = false) {
-    if (!space || !book) return false
-    try {
-      const current = load(demo)
-      if (current.version !== space.version || space !== latest.current)
-        throw Error('数据已在另一个页面更新，请刷新后核对最新版本。')
-      const next = structuredClone(space)
-      fn(next[scope]!, next)
-      if (book.archived && JSON.stringify(next[scope]) !== JSON.stringify(book))
-        throw Error('已归档的账本仅供查看')
-      next.version = space.version + 1
-      localStorage.setItem(storageKey(demo), JSON.stringify(next))
-      latest.current = next
-      setSpace(next)
-      setProblem('')
-      if (message) setToast({ message, undo: undo ? space : undefined, version: next.version })
-      else setToast(undefined)
-      return true
-    } catch (err) {
-      setProblem(err instanceof DOMException ? '浏览器存储失败，请检查剩余空间。' : (err as Error).message)
-      return false
-    }
-  }
+  const route = useCallback(() => {
+    const r = readRoute(bookKey)
+    setPage(r.page)
+    setKey(r.scope)
+    setPanel(r.newEntry ? { kind: 'new' } : null)
+    setFilters({})
+    setProblem('')
+    setToast(undefined)
+  }, [bookKey])
+
+  const refreshBooks = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const targetMonth = monthRef.current
+        const [list, preferences] = await Promise.all([
+          api.books.list({ limit: 100 }),
+          api.auth.getSettings(),
+        ])
+        if (signal?.aborted) return
+        const pairBook = list.items.find((b) => b.kind === 'pair')
+        const [personal, pair] = await Promise.all([
+          loadBook(session.default_book_id, targetMonth, user.id),
+          pairBook && loadBook(pairBook.id, targetMonth, user.id),
+        ])
+        if (signal?.aborted) return
+        setBooks({ personal, pair })
+        setSettings(preferences)
+        setProblem('')
+      } catch (err) {
+        if (!signal?.aborted) setProblem(api.isApiError(err) ? err.message : '账本加载失败，请重试')
+      }
+    },
+    [session.default_book_id, user.id],
+  )
+
   useEffect(() => {
-    function route() {
-      const r = readRoute()
-      setPage(r.page)
-      setKey(r.scope)
-      setPanel(r.newEntry && !latest.current?.[r.scope]?.archived ? { kind: 'new' } : null)
-      setFilters({})
-      setProblem('')
-      setToast(undefined)
-    }
-    try {
-      const trial = localStorage.getItem('swift:mode') !== 'local'
-      const state = load(trial)
-      setDemo(trial)
-      setSpace(state)
-      latest.current = state
-      setClock(shanghai())
-      setMonth(monthOf(trial ? exampleDate : shanghai()))
-      setHidden(localStorage.getItem('swift:mask') === 'true')
-      route()
-    } catch {
-      setFatal(true)
-    }
-    const timer = setInterval(() => setClock(shanghai()), 30000)
+    const controller = new AbortController()
+    setDecorations(localStorage.getItem(decorationsKey) !== 'false')
+    route()
+    void refreshBooks(controller.signal)
+    const timer = setInterval(() => {
+      if (Date.now() >= Date.parse(session.expires_at)) window.dispatchEvent(new Event('swift:expired'))
+      else setClock(shanghai())
+    }, 30000)
     window.addEventListener('popstate', route)
     return () => {
+      controller.abort()
       clearInterval(timer)
       window.removeEventListener('popstate', route)
     }
-  }, [])
+  }, [decorationsKey, refreshBooks, route, session.expires_at])
+
+  async function logout() {
+    try {
+      await api.auth.logout()
+    } catch (err) {
+      if (!api.isApiError(err) || err.status !== 401) {
+        setProblem('退出登录失败，请检查网络后重试')
+        return
+      }
+    }
+    for (const item of [books?.personal, books?.pair]) {
+      if (item) sessionStorage.removeItem(draftKey(user.id, item.index.bookId))
+    }
+    sessionStorage.removeItem(bookKey)
+    onLogout()
+  }
+
+  async function savePreference(key: 'decorations' | 'assistant' | 'reminders' | 'hide_amounts') {
+    if (!settings) return
+    if (key === 'decorations') {
+      localStorage.setItem(decorationsKey, String(!decorations))
+      setDecorations(!decorations)
+      return
+    }
+    const field = key === 'assistant' ? 'ai_enabled' : key === 'reminders' ? 'notify' : key
+    const { version, ...values } = settings
+    setToast(undefined)
+    try {
+      const next = await api.auth.saveSettings({ ...values, [field]: !settings[field] }, version)
+      setSettings(next)
+      setProblem('')
+    } catch (err) {
+      setProblem(api.isApiError(err) ? err.message : '保存偏好失败，请重试')
+    }
+  }
+
+  async function act(fn: () => Promise<unknown>, message?: string) {
+    if (!current) return false
+    let result
+    try {
+      result = await fn()
+    } catch (err) {
+      if (api.isApiError(err)) {
+        const field = err.fields[0]
+        setProblem(field ? err.message + '（' + field.message + '）' : err.message)
+      } else setProblem(err instanceof Error ? err.message : '操作失败，请稍后重试')
+      return false
+    }
+    // 已成功写入时，刷新失败也不能让用户再次提交同一笔交易。
+    try {
+      const id = current.index.bookId
+      const updated = await loadBook(id, monthRef.current, user.id)
+      setBooks((prev) => prev && { ...prev, [scope]: updated })
+      setProblem('')
+      setToast(typeof result === 'string' ? result : message)
+    } catch {
+      setToast('已保存，账本刷新失败，请刷新页面查看')
+    }
+    return true
+  }
+
   useEffect(() => {
     if (!toast) return
     const t = setTimeout(() => setToast(undefined), 5500)
@@ -227,8 +344,8 @@ export default function App() {
     function keys(e: KeyboardEvent) {
       if (
         !panel &&
-        !book?.archived &&
-        page !== 'start' &&
+        book &&
+        !book.archived &&
         !e.ctrlKey &&
         !e.altKey &&
         !e.metaKey &&
@@ -242,20 +359,51 @@ export default function App() {
     window.addEventListener('keydown', keys)
     return () => window.removeEventListener('keydown', keys)
   }, [panel, page, book, hidden])
-  if (fatal)
+
+  if (!books || !current || !book || !settings) {
+    if (!problem) return <Loading />
     return (
-      <p role="alert" className="p-10">
-        无法读取本机账本。请检查站点存储权限，原数据未被覆盖。
-      </p>
+      <main className="start">
+        <section className="card stack">
+          <p role="alert" className="error">
+            {problem}
+          </p>
+          <button
+            className="primary"
+            onClick={() => {
+              setProblem('')
+              void refreshBooks()
+            }}
+          >
+            重新加载账本
+          </button>
+          <button className="link" onClick={logout}>
+            退出登录
+          </button>
+        </section>
+      </main>
     )
-  if (!book || !space)
-    return (
-      <div className="skeleton" aria-label="正在加载账本">
-        <div />
-        <div />
-      </div>
-    )
+  }
+  const space: Space = {
+    personal: books.personal.book,
+    pair: books.pair?.book,
+    assistant: settings.ai_enabled,
+    decorations,
+    reminders: settings.notify,
+    payday: 10,
+  }
   const report = summary(book, month, today)
+  const budgetView = current.budget
+  if (budgetView?.month === month && scope === 'personal') {
+    const limit = api.minor(budgetView.limit_minor)
+    if (limit > 0) {
+      report.budget = { total: limit, limits: report.budget?.limits || {} }
+      report.remaining = api.minor(budgetView.remaining_minor)
+      report.daily = api.minor(budgetView.daily_minor)
+      report.reserved = api.minor(budgetView.pending_minor)
+      report.spent = api.minor(budgetView.spent_minor ?? budgetView.used_minor)
+    }
+  }
   const Current = pages[page]
   const message = problem && (
     <button onClick={() => setProblem('')} className="error w-full" role="alert">
@@ -270,10 +418,10 @@ export default function App() {
       value={{
         space,
         scope,
-        demo,
-        book,
+        book: { ...book, goals: book.goals.map((g) => (plans[g.id] ? { ...g, plan: plans[g.id] } : g)) },
+        savePlan: (id, plan) => setPlans((prev) => ({ ...prev, [id]: plan })),
         today,
-        now,
+        now: clock,
         month,
         report,
         page,
@@ -282,48 +430,37 @@ export default function App() {
         open,
         close,
         go,
-        update,
         notify,
-        enter,
-        reset: () => {
-          for (const k of ['personal', 'pair']) sessionStorage.removeItem('swift:draft:' + demo + k)
-          sessionStorage.removeItem('swift:question')
-          localStorage.removeItem(storageKey(demo))
-          enter(demo)
-        },
         setMonth,
         money: (n, short) => (hidden ? '••••' : '¥' + fmt(n, short)),
         hidden,
-        toggle: () => {
-          setToast(undefined)
-          setHidden(!hidden)
-          localStorage.setItem('swift:mask', String(!hidden))
-        },
+        toggle: () => savePreference('hide_amounts'),
+        setPreference: savePreference,
+        index: current.index,
+        user,
+        act,
+        refreshBooks,
+        logout,
       }}
     >
-      {page === 'start' ? (
-        <>
-          {message}
-          {content}
-        </>
-      ) : (
-        <div className="shell">
-          <Navigation />
-          <main className="workspace">
-            <Header />
-            {!panel && message}
-            {book.archived && <p className="notice">已归档 · 此共同本仅供查看</p>}
-            <div className="layout">
-              <div className="min-w-0">{content}</div>
-              <Rail />
-            </div>
-          </main>
-        </div>
-      )}
+      <div className="shell" data-decorations={space.decorations}>
+        <Navigation />
+        <main className="workspace">
+          <Header />
+          {!panel && message}
+          {book.archived && <p className="notice">已归档 · 此共同本仅供查看</p>}
+          <div className="layout">
+            <div className="min-w-0">{content}</div>
+            <Rail />
+          </div>
+        </main>
+      </div>
       {panel && (
         <div className="dialogLayer">
           <PanelError.Provider value={message}>
-            {hidden && panel.kind === 'new' ? (
+            {book.archived && panel.kind === 'new' ? (
+              <Modal title="已归档">此账本仅供查看。</Modal>
+            ) : hidden && panel.kind === 'new' ? (
               <Modal title="金额已隐藏">请先显示金额，再进入编辑。</Modal>
             ) : (
               <PanelContent key={panel.kind + ('id' in panel ? panel.id : '')} p={panel} />
@@ -334,18 +471,7 @@ export default function App() {
       {toast && !panel && (
         <div className="toast" role="status">
           <PawPrint size={21} weight="fill" />
-          <span>{toast.message}</span>
-          {toast.undo && toast.version === space.version && (
-            <button
-              onClick={() =>
-                update((_, s) => {
-                  Object.assign(s, toast.undo)
-                }, '已撤销')
-              }
-            >
-              撤销
-            </button>
-          )}
+          <span>{toast}</span>
           <button className="icon" aria-label="关闭提示" onClick={() => setToast(undefined)}>
             <X />
           </button>
@@ -355,7 +481,7 @@ export default function App() {
   )
 }
 function Navigation() {
-  const { page, go, open, demo, book, space } = useApp()
+  const { page, go, open, book, space, user, logout } = useApp()
   const pressed = useRef(false),
     timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const button = ([p, Icon]: [Page, typeof House]) => (
@@ -414,11 +540,12 @@ function Navigation() {
           {space.decorations && <SleepingCat />}
           <div className="divider" />
           {button(['settings', GearSix])}
-          <button className="localMode" onClick={() => go('start')}>
-            {demo ? '演示模式' : '仅存本机'}
-            <span>
-              {demo ? '开始记账' : '切换'} <CaretRight size={13} />
-            </span>
+          <button className="profileButton" onClick={() => go('settings')}>
+            <b className="truncate">{user.display_name}</b>
+            <CaretRight size={14} />
+          </button>
+          <button className="navItem" onClick={logout}>
+            退出登录
           </button>
         </div>
       </aside>
@@ -431,7 +558,7 @@ function Navigation() {
   )
 }
 function Header() {
-  const { month, setMonth, book, page, open, go, demo, report, hidden, toggle, space } = useApp()
+  const { month, setMonth, book, page, open, go, report, hidden, toggle, space } = useApp()
   const alerts = (space.reminders && report.bills.length) || book.entries.some((e) => e.status === '待确认')
   return (
     <header className="topbar">
@@ -439,7 +566,7 @@ function Header() {
         <button className="avatar icon" aria-label="进入设置" onClick={() => go('settings')}>
           {space.decorations ? <Cat /> : <GearSix size={25} />}
         </button>
-        <button className="bookname" onClick={() => open({ kind: 'book' })}>
+        <button className="bookname" aria-haspopup="dialog" onClick={() => open({ kind: 'book' })}>
           <span className="truncate">{book.name}</span>
           <CaretDown size={18} weight="bold" />
         </button>
@@ -447,11 +574,6 @@ function Header() {
           {book.shared ? <Users size={15} /> : <LockSimple size={15} />}
           {book.shared ? '共同可见' : '仅自己可见'}
         </span>
-        {demo && (
-          <button className="demo" onClick={() => go('start')}>
-            演示
-          </button>
-        )}
       </div>
       <div className="flex items-center shrink-0 gap-1 md:gap-3">
         {page !== 'home' && (
@@ -463,8 +585,8 @@ function Header() {
           <button className="icon" aria-label="上个月" onClick={() => setMonth(monthShift(month, -1))}>
             <CaretLeft size={17} />
           </button>
-          <button className="monthValue" onClick={() => open({ kind: 'month' })}>
-            <CalendarBlank size={19} />
+          <button className="monthValue" aria-haspopup="dialog" onClick={() => open({ kind: 'month' })}>
+            <CalendarHeart size={22} weight="duotone" />
             <span>
               <span>{month.slice(0, 4)} 年 </span>
               {Number(month.slice(5))} 月
@@ -484,41 +606,21 @@ function Header() {
   )
 }
 function MonthPicker() {
-  const { month, today, setMonth, close } = useApp()
-  const [year, setYear] = useState(+month.slice(0, 4))
-  function select(m: string) {
-    setMonth(m)
-    close()
-  }
+  const { month, setMonth, close } = useApp()
   return (
-    <Modal title="选择月份">
-      <div className="between">
-        <button className="icon" aria-label="上一年" onClick={() => setYear(year - 1)}>
-          <CaretLeft />
-        </button>
-        <h2>{year} 年</h2>
-        <button className="icon" aria-label="下一年" onClick={() => setYear(year + 1)}>
-          <CaretRight />
-        </button>
-      </div>
-      <div className="grid grid-cols-3 gap-2 my-4">
-        {Array.from({ length: 12 }, (_, i) => {
-          const m = year + '-' + pad(i + 1)
-          return (
-            <button key={m} className={m === month ? 'primary' : 'soft'} onClick={() => select(m)}>
-              {i + 1} 月
-            </button>
-          )
-        })}
-      </div>
-      <button className="link mx-auto" onClick={() => select(monthOf(today))}>
-        回到本月
-      </button>
+    <Modal title="选择月份" compact>
+      <MonthGrid
+        value={month}
+        onChange={(m) => {
+          setMonth(m)
+          close()
+        }}
+      />
     </Modal>
   )
 }
 function PanelContent({ p }: { p: Panel }) {
-  const { space, scope, open, go, demo } = useApp()
+  const { space, scope, open, go } = useApp()
   switch (p.kind) {
     case 'new':
       return <EntryEditor {...p} />
@@ -535,12 +637,18 @@ function PanelContent({ p }: { p: Panel }) {
                 space[k] && (
                   <button
                     key={k}
-                    className="choice"
+                    className="choice bookChoice"
                     aria-pressed={scope === k}
                     onClick={() => go('home', { scope: k })}
                   >
-                    {k === 'personal' ? <LockSimple /> : <Heart />}
-                    {space[k]!.name}
+                    <span className="mark">
+                      {k === 'personal' ? (
+                        <LockSimple weight="duotone" size={22} />
+                      ) : (
+                        <Heart weight="duotone" size={22} />
+                      )}
+                    </span>
+                    <span className="truncate">{space[k]!.name}</span>
                     <small>
                       {space[k]!.archived ? '只读归档' : k === 'pair' ? '共同可见' : '仅自己可见'}
                     </small>
@@ -553,9 +661,6 @@ function PanelContent({ p }: { p: Panel }) {
                 新建情侣本
               </button>
             )}
-            <button className="link" onClick={() => go('start')}>
-              {demo ? '离开演示，开始记账' : '查看演示账本'}
-            </button>
           </div>
         </Modal>
       )
@@ -579,6 +684,8 @@ function PanelContent({ p }: { p: Panel }) {
       return <Templates />
     case 'createPair':
       return <PairEditor />
+    case 'joinPair':
+      return <JoinPair />
     case 'settle':
       return <Settle />
     case 'import':

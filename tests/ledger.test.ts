@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { seed, exampleDate } from '../lib/data'
+import { seed, exampleDate, sampleInput } from './fixtures'
 import {
   balance,
   summary,
@@ -13,7 +13,7 @@ import {
   reserve,
   active,
 } from '../lib/ledger'
-import { payDates, sampleInput, simulate } from '../lib/forecast'
+import { payDates, simulate } from '../lib/forecast'
 test('P01–P10 每笔余额与预算', () => {
   const b = seed().personal
   const expected = [

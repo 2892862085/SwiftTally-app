@@ -2,52 +2,30 @@ package service
 
 import (
 	"context"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"math/big"
+	"net/mail"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/2892862085/SwiftTally-app/backend/internal/domain"
 	"github.com/2892862085/SwiftTally-app/backend/internal/store"
 )
 
-// Auth 负责登录挑战、会话与 CSRF。
+// Auth 负责邮箱密码认证与数据库会话。
 type Auth struct {
-	db *store.DB
-	// Mailer 是验证码投递适配器。开发环境用模拟实现，禁止附真实凭证。
-	Mailer Mailer
-	// SessionTTL 会话有效期。
+	db         *store.DB
 	SessionTTL time.Duration
-	// ChallengeTTL 验证码有效期。
-	ChallengeTTL time.Duration
 }
 
-// Mailer 投递登录验证码。
-type Mailer interface {
-	SendLoginCode(ctx context.Context, email, code string) error
-}
-
-// NewAuth 创建认证服务。
-func NewAuth(db *store.DB, mailer Mailer) *Auth {
-	return &Auth{
-		db:           db,
-		Mailer:       mailer,
-		SessionTTL:   30 * 24 * time.Hour,
-		ChallengeTTL: 10 * time.Minute,
-	}
-}
-
-// Challenge 是登录挑战响应。验证码只经邮件送达，响应中不含验证码。
-type Challenge struct {
-	ChallengeID string `json:"challenge_id"`
-	ExpiresAt   string `json:"expires_at"`
-	// MaskedEmail 用于界面提示，不泄露完整邮箱。
-	MaskedEmail string `json:"masked_email,omitempty"`
+func NewAuth(db *store.DB) *Auth {
+	return &Auth{db: db, SessionTTL: 30 * 24 * time.Hour}
 }
 
 // Person 是用户公开信息。
@@ -65,142 +43,170 @@ type Session struct {
 	DefaultBookID string `json:"default_book_id"`
 }
 
-// SendLoginCode 发送登录验证码。
-//
-// 契约：相同身份返回同形响应，限时、限次。验证码只经邮件送达。
-func (a *Auth) SendLoginCode(ctx context.Context, email string) (*Challenge, *domain.AppError) {
-	email = strings.TrimSpace(strings.ToLower(email))
-	if email == "" || !strings.Contains(email, "@") {
-		return nil, domain.ErrValidation("邮箱格式不正确").
-			WithField("/email", "FORMAT", "请输入有效邮箱")
+func normalizeEmail(raw string) (string, *domain.AppError) {
+	email := strings.ToLower(strings.TrimSpace(raw))
+	addr, err := mail.ParseAddress(email)
+	_, host, _ := strings.Cut(email, "@")
+	if err != nil || addr.Address != email || len(email) > 254 || !strings.Contains(host, ".") || strings.ContainsAny(email, " <>\x00") {
+		return "", domain.ErrValidation("请输入有效的邮箱地址").WithField("/email", "FORMAT", "邮箱格式不正确")
 	}
-	digest := emailDigest(email)
-
-	// 限次：同一邮箱 10 分钟内最多 5 次
-	var recent int
-	err := a.db.QueryRowContext(ctx, a.db.Rebind(
-		`SELECT COUNT(*) FROM login_challenges
-		  WHERE email_digest = ? AND created_at > ?`),
-		digest, store.Now().Add(-10*time.Minute)).Scan(&recent)
-	if err != nil {
-		return nil, domain.NewError(domain.CodeTemporary, "读取挑战记录失败")
-	}
-	if recent >= 5 {
-		return nil, domain.NewError(domain.CodeRateLimited, "验证码发送过于频繁，请稍后再试").
-			WithField("/email", "RATE_LIMITED", "10 分钟内最多 5 次")
-	}
-
-	code, err := randomDigits(6)
-	if err != nil {
-		return nil, domain.NewError(domain.CodeTemporary, "生成验证码失败")
-	}
-	challengeID := store.NewID("chl")
-	expiresAt := store.Now().Add(a.ChallengeTTL)
-
-	if _, err := a.db.ExecContext(ctx, a.db.Rebind(
-		`INSERT INTO login_challenges (id, email_digest, email, code_digest, created_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`),
-		challengeID, digest, email, hashCode(code), store.Now(), expiresAt); err != nil {
-		return nil, domain.NewError(domain.CodeTemporary, "保存挑战失败")
-	}
-
-	if a.Mailer != nil {
-		if err := a.Mailer.SendLoginCode(ctx, email, code); err != nil {
-			return nil, domain.NewError(domain.CodeTemporary, "验证码投递失败，请稍后重试")
-		}
-	}
-
-	return &Challenge{
-		ChallengeID: challengeID,
-		ExpiresAt:   store.FormatTime(expiresAt),
-		MaskedEmail: maskEmail(email),
-	}, nil
+	return email, nil
 }
 
-// VerifyLogin 验证邮箱并登录。
-//
-// 契约：挑战单次使用。首次登录原子创建个人本、日常钱包与默认分类。
-// 重复验证不得重复建本。异常 401 INVALID_CODE。
-func (a *Auth) VerifyLogin(ctx context.Context, challengeID, code string) (*Session, string, *domain.AppError) {
-	if challengeID == "" || code == "" {
-		return nil, "", domain.ErrValidation("challenge_id 与 code 必填").
-			WithField("/challenge_id", "REQUIRED", "挑战编号与验证码必填")
-	}
+const hashPrefix = "pbkdf2-sha256$600000$"
 
+func derivePassword(password, salt string) (string, error) {
+	key, err := pbkdf2.Key(sha256.New, password, []byte(salt), 600000, 32)
+	if err != nil {
+		return "", err
+	}
+	return hashPrefix + salt + "$" + hex.EncodeToString(key), nil
+}
+
+func hashPassword(password string) (string, *domain.AppError) {
+	n := utf8.RuneCountInString(password)
+	if n < 8 || n > 128 || strings.TrimSpace(password) == "" {
+		return "", domain.ErrValidation("密码需为 8 至 128 个字符，不能全为空格").WithField("/password", "LENGTH", "请检查密码长度")
+	}
+	hash, err := derivePassword(password, rand.Text())
+	if err != nil {
+		return "", domain.NewError(domain.CodeTemporary, "暂时无法设置密码")
+	}
+	return hash, nil
+}
+
+func checkPassword(password, hash string) bool {
+	// 没有密码或账号不存在时也执行相同的派生运算。
+	salt, _, ok := strings.Cut(strings.TrimPrefix(hash, hashPrefix), "$")
+	if !ok {
+		salt = rand.Text()
+	}
+	actual, err := derivePassword(password, salt)
+	return err == nil && subtle.ConstantTimeCompare([]byte(actual), []byte(hash)) == 1
+}
+
+// Register 在同一事务中创建账号、个人本和会话。邮箱唯一索引裁决并发注册。
+func (a *Auth) Register(ctx context.Context, rawEmail, password string) (*Session, string, *domain.AppError) {
+	email, appErr := normalizeEmail(rawEmail)
+	if appErr != nil {
+		return nil, "", appErr
+	}
+	hash, appErr := hashPassword(password)
+	if appErr != nil {
+		return nil, "", appErr
+	}
 	tx, err := a.db.BeginLedgerTx(ctx, "", "")
 	if err != nil {
 		return nil, "", domain.NewError(domain.CodeTemporary, "开启事务失败")
 	}
 	defer tx.Rollback()
-
-	// 锁定挑战，核对有效期与使用状态
-	var email, codeDig string
-	var expiresAt time.Time
-	var consumedAt sql.NullTime
-	var attempts int
+	userID, displayName := store.NewID("usr"), defaultDisplayName(email)
 	err = tx.QueryRow(ctx,
-		`SELECT email, code_digest, expires_at, consumed_at, attempt_count
-		   FROM login_challenges WHERE id = ? FOR UPDATE`,
-		challengeID).Scan(&email, &codeDig, &expiresAt, &consumedAt, &attempts)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, "", domain.NewError(domain.CodeInvalidCode, "验证码无效或已过期")
-		}
-		return nil, "", domain.NewError(domain.CodeTemporary, "读取挑战失败")
-	}
-	if consumedAt.Valid {
-		// 挑战单次使用
-		return nil, "", domain.NewError(domain.CodeInvalidCode, "验证码已使用，请重新获取")
-	}
-	if store.Now().After(expiresAt) {
-		return nil, "", domain.NewError(domain.CodeInvalidCode, "验证码已过期，请重新获取")
-	}
-	if attempts >= 5 {
-		return nil, "", domain.NewError(domain.CodeInvalidCode, "验证码错误次数过多，请重新获取")
-	}
-	if subtle.ConstantTimeCompare([]byte(hashCode(code)), []byte(codeDig)) != 1 {
-		if _, err := tx.Exec(ctx,
-			`UPDATE login_challenges SET attempt_count = attempt_count + 1 WHERE id = ?`,
-			challengeID); err != nil {
-			return nil, "", domain.NewError(domain.CodeTemporary, "更新尝试次数失败")
-		}
-		_ = tx.Commit()
-		return nil, "", domain.NewError(domain.CodeInvalidCode, "验证码不正确")
-	}
-
-	// 消费挑战
-	if _, err := tx.Exec(ctx,
-		`UPDATE login_challenges SET consumed_at = ? WHERE id = ?`,
-		store.Now(), challengeID); err != nil {
-		return nil, "", domain.NewError(domain.CodeTemporary, "消费挑战失败")
-	}
-
-	// 查找或创建用户。重复验证不得重复建本。
-	var userID, displayName string
-	err = tx.QueryRow(ctx,
-		`SELECT id, display_name FROM users WHERE lower(email) = lower(?)`,
-		email).Scan(&userID, &displayName)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, "", domain.NewError(domain.CodeTemporary, "查询用户失败")
-	}
+		`INSERT INTO users (id, email, display_name, password_hash)
+		 VALUES (?, ?, ?, ?) ON CONFLICT (lower(email)) DO NOTHING RETURNING id`,
+		userID, email, displayName, hash).Scan(&userID)
 	if errors.Is(err, sql.ErrNoRows) {
-		userID = store.NewID("usr")
-		displayName = defaultDisplayName(email)
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO users (id, email, display_name, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?)`,
-			userID, email, displayName, store.Now(), store.Now()); err != nil {
-			return nil, "", domain.NewError(domain.CodeTemporary, "创建用户失败")
+		return nil, "", domain.NewError(domain.CodeEmailTaken, "该邮箱已注册，请直接登录")
+	}
+	if err != nil {
+		return nil, "", domain.NewError(domain.CodeTemporary, "创建账号失败")
+	}
+	if appErr := bootstrapPersonalBook(ctx, tx, userID, displayName); appErr != nil {
+		return nil, "", appErr
+	}
+	return a.createSession(ctx, tx, userID, email, displayName)
+}
+
+// InitializePassword 只供本地管理命令使用。不能通过重复注册接管旧账号。
+func (a *Auth) InitializePassword(ctx context.Context, rawEmail, password string) *domain.AppError {
+	email, appErr := normalizeEmail(rawEmail)
+	if appErr != nil {
+		return appErr
+	}
+	hash, appErr := hashPassword(password)
+	if appErr != nil {
+		return appErr
+	}
+	tx, err := a.db.BeginLedgerTx(ctx, "", "")
+	if err != nil {
+		return domain.NewError(domain.CodeTemporary, "开启事务失败")
+	}
+	defer tx.Rollback()
+	var userID string
+	err = tx.QueryRow(ctx,
+		`UPDATE users SET password_hash = ?, updated_at = ?, failed_logins = 0, login_locked_until = NULL
+		  WHERE lower(email) = ? AND password_hash IS NULL AND deleted_at IS NULL RETURNING id`,
+		hash, store.Now(), email).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ErrValidation("未找到该旧账号或已经设置过密码")
+	}
+	if err != nil {
+		return domain.NewError(domain.CodeTemporary, "初始化密码失败")
+	}
+	if _, err := tx.Exec(ctx, `UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`,
+		store.Now(), userID); err != nil || tx.Commit() != nil {
+		return domain.NewError(domain.CodeTemporary, "初始化密码失败")
+	}
+	return nil
+}
+
+func (a *Auth) Login(ctx context.Context, rawEmail, password string) (*Session, string, *domain.AppError) {
+	email, appErr := normalizeEmail(rawEmail)
+	if appErr != nil {
+		return nil, "", appErr
+	}
+	invalid := domain.NewError(domain.CodeInvalidCredentials, "邮箱或密码错误")
+	if password == "" || utf8.RuneCountInString(password) > 128 {
+		return nil, "", invalid
+	}
+	tx, err := a.db.BeginLedgerTx(ctx, "", "")
+	if err != nil {
+		return nil, "", domain.NewError(domain.CodeTemporary, "开启事务失败")
+	}
+	defer tx.Rollback()
+	var userID, displayName, hash string
+	var failures int
+	var locked sql.NullTime
+	err = tx.QueryRow(ctx,
+		`SELECT id, display_name, COALESCE(password_hash, ''), failed_logins, login_locked_until
+		   FROM users WHERE lower(email) = ? AND deleted_at IS NULL FOR UPDATE`,
+		email).Scan(&userID, &displayName, &hash, &failures, &locked)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, "", domain.NewError(domain.CodeTemporary, "查询账号失败")
+	}
+	if locked.Valid && locked.Time.After(store.Now()) {
+		appErr := domain.NewError(domain.CodeRateLimited, "登录尝试过多，请稍后再试")
+		appErr.RetryAfter = int(time.Until(locked.Time).Seconds()) + 1
+		return nil, "", appErr
+	}
+	if !checkPassword(password, hash) {
+		if userID == "" {
+			return nil, "", invalid
 		}
-		// 原子创建个人本、日常钱包与默认分类
-		if appErr := bootstrapPersonalBook(ctx, tx, userID, displayName); appErr != nil {
-			return nil, "", appErr
+		failures++
+		var until *time.Time
+		if failures >= 5 {
+			t := store.Now().Add(10 * time.Minute)
+			failures, until = 0, &t
+		}
+		if _, err := tx.Exec(ctx, `UPDATE users SET failed_logins = ?, login_locked_until = ? WHERE id = ?`,
+			failures, until, userID); err != nil || tx.Commit() != nil {
+			return nil, "", domain.NewError(domain.CodeTemporary, "更新登录状态失败")
+		}
+		return nil, "", invalid
+	}
+	if failures > 0 || locked.Valid {
+		if _, err := tx.Exec(ctx, `UPDATE users SET failed_logins = 0, login_locked_until = NULL WHERE id = ?`, userID); err != nil {
+			return nil, "", domain.NewError(domain.CodeTemporary, "更新登录状态失败")
 		}
 	}
+	return a.createSession(ctx, tx, userID, email, displayName)
+}
 
+func (a *Auth) createSession(ctx context.Context, tx *store.Tx, userID, email, displayName string) (*Session, string, *domain.AppError) {
 	// 取默认个人本
 	var defaultBookID string
-	err = tx.QueryRow(ctx,
+	err := tx.QueryRow(ctx,
 		`SELECT b.id FROM books b
 		   JOIN members m ON m.book_id = b.id AND m.user_id = ?
 		  WHERE b.kind = 'personal' AND b.state = 'active'
@@ -211,9 +217,9 @@ func (a *Auth) VerifyLogin(ctx context.Context, challengeID, code string) (*Sess
 	}
 
 	// 创建会话
-	sessionID := store.NewID("ses")
-	csrf := randomToken(32)
-	expiresAt = store.Now().Add(a.SessionTTL)
+	sessionID := "ses_" + rand.Text()
+	csrf := rand.Text()
+	expiresAt := store.Now().Add(a.SessionTTL)
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO sessions (id, user_id, csrf_token, created_at, expires_at)
 		 VALUES (?, ?, ?, ?, ?)`,
@@ -254,7 +260,7 @@ func (a *Auth) LoadSession(ctx context.Context, sessionID string) (*ActiveSessio
 		`SELECT s.id, s.user_id, s.csrf_token, s.expires_at, s.revoked_at,
 		        u.email, u.display_name
 		   FROM sessions s JOIN users u ON u.id = s.user_id
-		  WHERE s.id = ?`), sessionID).
+		  WHERE s.id = ? AND u.deleted_at IS NULL`), sessionID).
 		Scan(&s.SessionID, &s.UserID, &s.CSRFToken, &s.ExpiresAt, &revokedAt,
 			&s.Email, &s.Name)
 	if err != nil {
@@ -352,55 +358,11 @@ func bootstrapPersonalBook(ctx context.Context, tx *store.Tx, userID, displayNam
 	return nil
 }
 
-// 辅助函数。
-
-func emailDigest(email string) string {
-	h := sha256.Sum256([]byte("swifttally-email:" + email))
-	return hex.EncodeToString(h[:])
-}
-
-func hashCode(code string) string {
-	h := sha256.Sum256([]byte("swifttally-code:" + code))
-	return hex.EncodeToString(h[:])
-}
-
-func randomDigits(n int) (string, error) {
-	out := make([]byte, n)
-	for i := range out {
-		v, err := rand.Int(rand.Reader, big.NewInt(10))
-		if err != nil {
-			return "", err
-		}
-		out[i] = byte('0' + v.Int64())
-	}
-	return string(out), nil
-}
-
-func randomToken(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return store.NewID("tok")
-	}
-	return hex.EncodeToString(b)
-}
-
-func maskEmail(email string) string {
-	at := strings.IndexByte(email, '@')
-	if at <= 1 {
-		return "***"
-	}
-	local := email[:at]
-	domain := email[at:]
-	if len(local) <= 2 {
-		return local[:1] + "***" + domain
-	}
-	return local[:1] + "***" + local[len(local)-1:] + domain
-}
-
 func defaultDisplayName(email string) string {
 	at := strings.IndexByte(email, '@')
 	if at <= 0 {
 		return "用户"
 	}
-	return email[:at]
+	name := []rune(email[:at])
+	return string(name[:min(len(name), 32)])
 }

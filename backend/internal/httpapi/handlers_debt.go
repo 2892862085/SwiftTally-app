@@ -943,6 +943,15 @@ func (s *Server) previewInstallment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	previewID := store.NewID("ipv")
+	// source_version 是激活时的快照版本：客户端要原样回传 expected_version，
+	// 这里必须给账户当前真实版本，否则激活一定 409 STALE_PREVIEW。
+	var accountVersion int64
+	if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
+		`SELECT version FROM accounts WHERE book_id = ? AND id = ?`),
+		c.BookID, in.AccountID).Scan(&accountVersion); err != nil {
+		writeError(w, r, domain.ErrNotVisible("账户不存在"))
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"preview_id":      previewID,
 		"account_id":      in.AccountID,
@@ -952,7 +961,7 @@ func (s *Server) previewInstallment(w http.ResponseWriter, r *http.Request) {
 		"fee_minor":       in.FeeMinor,
 		"total_minor":     in.FinancedMinor + in.FeeMinor,
 		"rows":            rows,
-		"source_version":  1,
+		"source_version":  accountVersion,
 	})
 }
 
@@ -1290,6 +1299,11 @@ func (s *Server) previewLoan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, appErr)
 		return
 	}
+	if in.AccountID == "" {
+		writeError(w, r, domain.ErrValidation("account_id 必填").
+			WithField("/account_id", "REQUIRED", "贷款需要挂账账户"))
+		return
+	}
 	rate, err := domain.ParseRate(in.AnnualRate)
 	if err != nil {
 		writeError(w, r, domain.ErrValidation("annual_rate 须为十进制小数文本，例如 0.06").
@@ -1341,8 +1355,18 @@ func (s *Server) previewLoan(w http.ResponseWriter, r *http.Request) {
 		"final_payment_minor":  sched.FinalPayment,
 		"final_balance_minor":  sched.FinalBalance,
 		"rows":                 rows,
-		"source_version":       1,
+		"source_version":       s.accountVersion(r, c.BookID, in.AccountID),
 	})
+}
+
+// accountVersion 读账户当前版本号；账户不存在时返回 0。
+// 贷款/分期试算把它作为 source_version 返回，激活时据此做乐观校验。
+func (s *Server) accountVersion(r *http.Request, bookID, accountID string) int64 {
+	var v int64
+	_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
+		`SELECT version FROM accounts WHERE book_id = ? AND id = ?`),
+		bookID, accountID).Scan(&v)
+	return v
 }
 
 func (s *Server) openLoan(w http.ResponseWriter, r *http.Request) {
@@ -1640,13 +1664,14 @@ func (s *Server) previewLoanChange(w http.ResponseWriter, r *http.Request) {
 	}
 	loanID := PathParam(r, "loan_id")
 
+	var loanVersion int64
 	var method, annualRate string
 	var principal, termMonths int64
 	var firstDueOn time.Time
 	if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT method, principal_minor, term_months, first_due_on, annual_rate
+		`SELECT version, method, principal_minor, term_months, first_due_on, annual_rate
 		   FROM loan_contracts WHERE book_id = ? AND id = ?`),
-		c.BookID, loanID).Scan(&method, &principal, &termMonths, &firstDueOn, &annualRate); err != nil {
+		c.BookID, loanID).Scan(&loanVersion, &method, &principal, &termMonths, &firstDueOn, &annualRate); err != nil {
 		writeError(w, r, domain.ErrNotVisible("贷款不存在"))
 		return
 	}
@@ -1716,7 +1741,7 @@ func (s *Server) previewLoanChange(w http.ResponseWriter, r *http.Request) {
 		"total_interest_minor":    sched.TotalInterest,
 		"total_payment_minor":     sched.TotalPayment,
 		"rows":                    rows,
-		"source_version":          1,
+		"source_version":          loanVersion,
 	})
 }
 

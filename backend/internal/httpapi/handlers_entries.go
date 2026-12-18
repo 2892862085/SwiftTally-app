@@ -77,20 +77,27 @@ func (s *Server) loadEntryView(r *http.Request, bookID, entryID string) (*EntryV
 
 	// 分摊
 	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT sp.member_id, sp.paid_minor, sp.share_minor
+		`SELECT sp.member_id, COALESCE(m.user_id, ''), sp.paid_minor, sp.share_minor
 		   FROM splits sp
 		   JOIN entry_revisions r ON r.id = sp.revision_id
+		   LEFT JOIN members m ON m.book_id = sp.book_id AND m.id = sp.member_id
 		  WHERE r.book_id = ? AND r.entry_id = ? AND r.revision = ?`),
 		bookID, entryID, ev.Version)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var memberID string
+			var memberUserID string
 			var paid, share int64
-			if err := rows.Scan(&memberID, &paid, &share); err == nil {
-				ev.Splits = append(ev.Splits, map[string]any{
+			if err := rows.Scan(&memberID, &memberUserID, &paid, &share); err == nil {
+				// member_id 是成员行 id（外键），member_user_id 供前端按登录用户匹配
+				s := map[string]any{
 					"member_id": memberID, "paid_minor": paid, "share_minor": share,
-				})
+				}
+				if memberUserID != "" {
+					s["member_user_id"] = memberUserID
+				}
+				ev.Splits = append(ev.Splits, s)
 			}
 		}
 	}

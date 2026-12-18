@@ -25,16 +25,6 @@ import (
 	"github.com/2892862085/SwiftTally-app/backend/internal/store"
 )
 
-// logMailer 是开发环境的验证码投递实现，只把验证码打到日志。
-//
-// 生产环境必须换成真实邮件服务；验证码不得出现在任何 API 响应中。
-type logMailer struct{}
-
-func (logMailer) SendLoginCode(_ context.Context, email, code string) error {
-	log.Printf("[mailer] 登录验证码已投递到 %s：%s（开发环境模拟，勿用于生产）", email, code)
-	return nil
-}
-
 func main() {
 	driver := envOr("ST_DB_DRIVER", "postgres")
 	dsn := os.Getenv("ST_DB_DSN")
@@ -49,7 +39,7 @@ func main() {
 	defer db.Close()
 
 	ledger := service.NewLedger(db)
-	auth := service.NewAuth(db, logMailer{})
+	auth := service.NewAuth(db)
 
 	srv := httpapi.NewServer(ledger, auth, db, envOr("ST_SECURE_COOKIE", "true") == "true")
 

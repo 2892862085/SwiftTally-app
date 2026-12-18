@@ -169,8 +169,8 @@ type IdempotencyScope struct {
 func (t *Tx) LockIdempotency(ctx context.Context, scope IdempotencyScope,
 	method, path, query, payloadHash string) (*IdempotencyRecord, *domain.AppError) {
 
-	// 先尝试插入占位行，冲突则读取既有记录
-	_, err := t.Exec(ctx,
+	// 先尝试插入占位行。插入成功即表示本次命令取得该键，尚无既有结果。
+	res, err := t.Exec(ctx,
 		`INSERT INTO requests (id, actor_id, book_id, request_key, method, path, query,
 		                      payload_hash, status, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', ?)
@@ -180,7 +180,16 @@ func (t *Tx) LockIdempotency(ctx context.Context, scope IdempotencyScope,
 	if err != nil {
 		return nil, domain.NewError(domain.CodeTemporary, "幂等键登记失败，请稍后重试")
 	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, domain.NewError(domain.CodeTemporary, "幂等键登记失败，请稍后重试")
+	}
+	if affected == 1 {
+		// 本次事务新建了占位行：键归当前命令所有，没有可重放的既有结果。
+		return nil, nil
+	}
 
+	// 键已存在：锁定既有记录，判断重放、复用或在途。
 	var rec IdempotencyRecord
 	var statusCode sql.NullInt64
 	var response, resultRef sql.NullString

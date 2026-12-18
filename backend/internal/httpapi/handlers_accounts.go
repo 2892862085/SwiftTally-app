@@ -811,6 +811,24 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	accountID := store.NewID("acc")
+	// limit_minor、used_principal_minor、frozen_minor、revolving 是 NOT NULL 列，
+	// 省略时取表默认值；baseline_minor 可空，缺省表示余额未知。
+	limitMinor := int64(0)
+	if in.LimitMinor != nil {
+		limitMinor = *in.LimitMinor
+	}
+	usedPrincipal := int64(0)
+	if in.OutstandingMinor != nil {
+		usedPrincipal = *in.OutstandingMinor
+	}
+	frozenMinor := int64(0)
+	if in.FrozenMinor != nil {
+		frozenMinor = *in.FrozenMinor
+	}
+	revolving := false
+	if in.Revolving != nil {
+		revolving = *in.Revolving
+	}
 	if _, err := s.DB.ExecContext(r.Context(), s.DB.Rebind(
 		`INSERT INTO accounts (id, book_id, owner_id, name, class, subtype, currency,
 		                       baseline_at, baseline_minor, limit_minor,
@@ -818,8 +836,8 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		                       include_in_forecast, version, created_at, created_by)
 		 VALUES (?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`),
 		accountID, c.BookID, sess.UserID, in.Name, in.Class, in.Subtype,
-		baselineAt, in.BaselineMinor, in.LimitMinor, in.OutstandingMinor,
-		in.FrozenMinor, in.Revolving, in.RestoreRule, in.IncludeInForecast,
+		baselineAt, in.BaselineMinor, limitMinor, usedPrincipal,
+		frozenMinor, revolving, in.RestoreRule, in.IncludeInForecast,
 		store.Now(), sess.UserID); err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "创建账户失败"))
 		return

@@ -55,32 +55,6 @@ export function Cat({
     </svg>
   )
 }
-export function Laptop() {
-  return (
-    <svg viewBox="0 0 126 100" fill="none" aria-hidden="true" className="w-24 shrink-0">
-      <ellipse cx="64" cy="87" rx="53" ry="6" fill="#ede7d4" />
-      <g
-        strokeLinejoin="round"
-        strokeLinecap="round"
-        stroke="#4a4a3c"
-        strokeWidth="2.6"
-        transform="rotate(-6 60 50)"
-      >
-        <rect x="26" y="16" width="79" height="60" rx="7" fill="#a6cbbd" />
-        <rect x="32" y="22" width="67" height="47" rx="3" fill="#e4f4e9" />
-        <path d="M17 74h97q-1 11-11 11H28Q18 85 17 74Z" fill="#fffbef" />
-        <path d="M55 75h20" strokeWidth="5" />
-        <path d="M66 59C62 55 49 49 51 40Q54 30 66 38Q77 30 80 40C83 49 70 56 66 59Z" fill="#f7b86c" />
-      </g>
-      <path
-        d="M13 19q1 9 8 10-7 0-8 9-1-9-8-9 7-1 8-10Zm98 31q1 5 6 6-5 1-6 7-1-6-6-7 5-1 6-6"
-        stroke="#d69b51"
-        strokeWidth="2"
-        fill="#fdd189"
-      />
-    </svg>
-  )
-}
 export function SleepingCat() {
   return (
     <svg

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -47,18 +48,35 @@ func New(root, baseURL string, secret []byte) (*Store, error) {
 	return &Store{root: root, secret: secret, baseURL: strings.TrimRight(baseURL, "/")}, nil
 }
 
-// path 返回对象在磁盘上的位置。key 只允许安全字符，防止目录穿越。
+// path 返回对象在磁盘上的位置。
+//
+// 键允许用「/」分层（附件为 att/<book>/<id>，导出为 export/<book>/<id>），
+// 但必须归一化后仍落在 root 之内：拒绝绝对路径、返回上层的 .. 段与空键，
+// 从而杜绝目录穿越。此前一律禁止「/」会让所有分层键写入失败。
 func (s *Store) path(key string) (string, error) {
-	if key == "" || strings.Contains(key, "..") || strings.ContainsAny(key, `\/`) {
+	if key == "" || strings.HasPrefix(key, "/") || strings.HasPrefix(key, `\`) {
 		return "", errors.New("storage: invalid key")
 	}
-	return filepath.Join(s.root, key), nil
+	clean := path.Clean(strings.ReplaceAll(key, `\`, "/"))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", errors.New("storage: invalid key")
+	}
+	full := filepath.Join(s.root, filepath.FromSlash(clean))
+	rel, err := filepath.Rel(s.root, full)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errors.New("storage: invalid key")
+	}
+	return full, nil
 }
 
 // Put 写入对象。
 func (s *Store) Put(key string, r io.Reader) (int64, error) {
 	p, err := s.path(key)
 	if err != nil {
+		return 0, err
+	}
+	// 分层键（att/<book>/<id>、export/<book>/<id>）的父目录需要先建出来。
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return 0, err
 	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)

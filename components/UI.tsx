@@ -70,33 +70,33 @@ export function Modal({
   children,
   action,
   wide = false,
+  compact = false,
   onClose,
 }: {
   title: string
   children: ReactNode
   action?: ReactNode
   wide?: boolean
+  compact?: boolean
   onClose?: () => void
 }) {
   const { close } = useApp()
+  const error = useContext(PanelError)
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     const node = ref.current!
     node.showModal()
     node.querySelector<HTMLInputElement>('.amountInput input')?.focus({ preventScroll: true })
-    document.body.style.overflow = 'hidden'
-    return () => {
-      node.close()
-      document.body.style.overflow = ''
-    }
+    return () => node.close()
   }, [])
   const dismiss = onClose || close
   return (
     <dialog
       ref={ref}
-      className={wide ? 'wide' : ''}
+      className={wide ? 'wide' : compact ? 'compact' : ''}
       aria-label={title}
       onCancel={(e) => {
+        e.stopPropagation()
         e.preventDefault()
         dismiss()
       }}
@@ -106,13 +106,13 @@ export function Modal({
     >
       <div className="sheet">
         <div className="sheethead">
-          <button className="icon" onClick={dismiss} aria-label="关闭">
+          <button type="button" className="icon" onClick={dismiss} aria-label="关闭">
             <X size={22} />
           </button>
           <h2>{title}</h2>
           <div className="flex justify-end">{action}</div>
         </div>
-        {useContext(PanelError)}
+        {!compact && error}
         {children}
       </div>
     </dialog>
@@ -124,19 +124,23 @@ export function Form({
   submit = '保存',
   disabled = false,
 }: {
-  onSave: (data: FormData) => void
+  onSave: (data: FormData) => void | Promise<void>
   children: ReactNode
   submit?: string
   disabled?: boolean
 }) {
   const [error, setError] = useState('')
-  function save(e: FormEvent<HTMLFormElement>) {
+  const [busy, setBusy] = useState(false)
+  async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     setError('')
+    setBusy(true)
     try {
-      onSave(new FormData(e.currentTarget))
+      await onSave(new FormData(e.currentTarget))
     } catch (err) {
       setError((err as Error).message)
+    } finally {
+      setBusy(false)
     }
   }
   return (
@@ -147,8 +151,8 @@ export function Form({
           {error}
         </p>
       )}
-      <button className="primary w-full" disabled={disabled}>
-        {submit}
+      <button className="primary w-full" disabled={disabled || busy}>
+        {busy ? '正在保存…' : submit}
       </button>
     </form>
   )
@@ -254,7 +258,7 @@ export function EntryRow({ e }: { e: Entry }) {
     ? e.paid === e.amount
       ? '我付'
       : !e.paid
-        ? '阿遥付'
+        ? '对方付'
         : '共同付款'
     : e.account + (e.to ? ' → ' + e.to : '')
   return (

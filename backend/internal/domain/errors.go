@@ -6,8 +6,8 @@ const (
 	CodeMalformed = "MALFORMED"
 
 	// 401
-	CodeSessionExpired = "SESSION_EXPIRED"
-	CodeInvalidCode    = "INVALID_CODE"
+	CodeSessionExpired     = "SESSION_EXPIRED"
+	CodeInvalidCredentials = "INVALID_CREDENTIALS"
 
 	// 403
 	CodeScopeDenied    = "SCOPE_DENIED"
@@ -18,6 +18,7 @@ const (
 	CodeNotVisible = "NOT_VISIBLE"
 
 	// 409
+	CodeEmailTaken         = "EMAIL_TAKEN"
 	CodeKeyReused          = "KEY_REUSED"
 	CodeInProgress         = "IN_PROGRESS"
 	CodeVersionConflict    = "VERSION_CONFLICT"
@@ -59,8 +60,8 @@ const (
 var httpStatusByCode = map[string]int{
 	CodeMalformed: 400,
 
-	CodeSessionExpired: 401,
-	CodeInvalidCode:    401,
+	CodeSessionExpired:     401,
+	CodeInvalidCredentials: 401,
 
 	CodeScopeDenied:    403,
 	CodeConsentRevoked: 403,
@@ -68,6 +69,7 @@ var httpStatusByCode = map[string]int{
 
 	CodeNotVisible: 404,
 
+	CodeEmailTaken:         409,
 	CodeKeyReused:          409,
 	CodeInProgress:         409,
 	CodeVersionConflict:    409,

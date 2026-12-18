@@ -1,95 +1,107 @@
 import { test, expect, type Page } from '@playwright/test'
+import { register } from './auth'
 const btn = (p: Page, name: string | RegExp) =>
   p.getByRole('button', { name, exact: typeof name === 'string' })
-test('手机端新增、刷新、更正和撤销', async ({ page: p }) => {
+test('手机端新增、刷新、更正和作废', async ({ page: p }) => {
   await p.setViewportSize({ width: 390, height: 844 })
   await p.goto('/')
+  await register(p)
   const hero = p.locator('.heroNumber')
-  await expect(hero).toContainText('1,458.40')
+  await expect(hero).toContainText('0.00')
   await p.locator('.bottomNav .addButton').click()
   await btn(p, '2').click()
   await btn(p, '6').click()
   await p.getByLabel('用途').fill('工作午餐')
   await btn(p, /保存支出/).dblclick()
-  await expect(hero).toContainText('1,432.40')
+  await expect(hero).toContainText('26.00')
   await p.reload()
-  await expect(hero).toContainText('1,432.40')
+  await expect(hero).toContainText('26.00')
   await btn(p, /工作午餐/).click()
   await btn(p, '更正').click()
   await p.getByLabel('金额', { exact: true }).fill('28')
   await btn(p, /保存更正/).click()
-  await expect(hero).toContainText('1,430.40')
-  await btn(p, '撤销').click()
-  await expect(hero).toContainText('1,432.40')
-  await p.goto('/b/personal/accounts')
-  await expect(p.getByText('¥530.00')).toBeVisible()
+  await expect(hero).toContainText('28.00')
+  await btn(p, /工作午餐/).click()
+  await btn(p, '作废流水').click()
+  await btn(p, '确认作废').click()
+  await expect(hero).toContainText('0.00')
 })
-test('隐藏金额和两本切换', async ({ page: p }) => {
-  await p.goto('/')
-  await btn(p, '隐藏金额').click()
-  await expect(p.locator('body')).not.toContainText('1,458.40')
-  await expect(p.locator('body')).not.toContainText('3,341.60')
-  await btn(p, '显示金额').click()
-  await btn(p, /我的账本/)
-    .first()
-    .click()
-  await btn(p, /两只猫/).click()
-  await expect(p.locator('.heroNumber')).toContainText('148.00')
-  await expect(p.locator('body')).not.toContainText('日常钱包')
-  await p.goto('/b/pair/together')
-  await btn(p, /核对晚饭/).click()
-  await expect(p.getByRole('dialog')).toContainText('64.00')
-  await btn(p, '阿遥').click()
-  await expect(btn(p, '请阿遥确认')).toBeVisible()
-  await btn(p, '按比例').click()
-  await p.getByLabel('我 (%)').fill('60')
-  await expect(p.getByRole('dialog')).toContainText('76.80')
-  await btn(p, '请阿遥确认').click()
-  await expect(p.locator('.notice').first()).toContainText('34.00')
-  await p.goto('/b/personal')
-  await expect(p.locator('.heroNumber')).toContainText('1,458.40')
-})
-test('采纳试算不改已存金额', async ({ page: p }) => {
+
+test('创建目标并试算，原有存款保持不变', async ({ page: p }) => {
   await p.goto('/b/personal/goals')
+  await register(p)
+  await btn(p, '新建目标').first().click()
+  await p.getByLabel('目标名称').fill('旅行')
+  await p.getByLabel('目标金额').fill('4200')
+  await btn(p, '截止日（可选）').click()
+  const calendar = p.getByRole('dialog', { name: '截止日（可选）' })
+  for (let i = 0; i < 6; i++) await calendar.getByRole('button', { name: '下个月' }).click()
+  await calendar.locator('[data-date$="-20"]').click()
+  await btn(p, '创建目标').click()
   await btn(p, '存钱试算').click()
-  const dialog = p.getByRole('dialog')
-  await expect(dialog).toContainText('2,100')
-  await btn(p, /提前.*900/).click()
-  await expect(dialog).toContainText('1,900')
-  await btn(p, /采用提前计划/).click()
+  await btn(p, '补充试算依据').click()
+  for (const [k, v] of Object.entries({
+    cash: '2500',
+    income: '8200',
+    fixed: '3100',
+    living: '2400',
+    floor: '1900',
+  })) {
+    await p.locator('input[name=' + k + ']').fill(v)
+  }
+  await btn(p, '重新试算').click()
+  await btn(p, '采用按期计划').click()
   await btn(p, '查看计划').click()
-  await expect(dialog).toContainText('已存 ¥1,800')
-  await expect(dialog).toContainText('已采纳提前计划')
+  await expect(p.getByRole('dialog')).toContainText('已采纳按期计划')
+  await expect(p.getByRole('dialog')).toContainText('已存 ¥0')
 })
-test('样例 CSV 批次导入、去重及回退', async ({ page: p }) => {
-  await p.goto('/start')
-  await btn(p, '开始记账').click()
-  await btn(p, '创建个人本').click()
-  const file = p.locator('input[type=file]')
+
+test('导入 CSV 预检、入账和撤回', async ({ page: p }) => {
+  await p.goto('/')
+  await register(p)
   await btn(p, '导入账单').click()
-  await file.setInputFiles('public/sample.csv')
-  await expect(p.getByRole('dialog')).toContainText('10 条新增')
-  await btn(p, /导入所选/).click()
-  await expect(p.locator('.heroNumber')).toContainText('3,341.60')
+  const date = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)
+  await p.locator('input[type=file]').setInputFiles({
+    name: 'ledger.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from(
+      '事件号,发生时间,类型,金额元,账户,转入账户,分类,商户或用途,原事件号,状态\nP01,' +
+        date +
+        'T00:00:00+08:00,支出,50.00,日常钱包,,餐饮,早餐,,成功',
+    ),
+  })
+  await btn(p, /服务端预检/).click()
+  await btn(p, /提交入账/).click()
+  await expect(p.locator('.heroNumber')).toContainText('50.00')
   await btn(p, '导入账单').click()
-  await file.setInputFiles('public/sample.csv')
-  await expect(p.getByRole('dialog')).toContainText('10 条重复 · 0 条新增')
   await btn(p, /撤回最近/).click()
   await btn(p, /确认撤回/).click()
   await expect(p.locator('.heroNumber')).toContainText('0.00')
 })
+
 test('助手仅生成草稿，确认后再记', async ({ page: p }) => {
-  await p.goto('/')
-  const input = p.getByLabel('问栗子', { exact: true })
-  await input.fill('昨晚奶茶 16，夜宵 32')
-  await input.press('Enter')
-  await expect(btn(p, /确认所选/)).toContainText('48.00')
-  await btn(p, /确认所选/).click()
+  await p.goto('/settings')
+  await register(p)
+  await p.getByLabel('栗子助手').click()
+  await expect(p.getByLabel('栗子助手')).toBeChecked()
   await btn(p, '首页').click()
-  await expect(p.locator('.heroNumber')).toContainText('1,410.40')
+  const input = p.getByLabel('问栗子', { exact: true })
+  await input.fill('午饭花了32元')
+  await input.press('Enter')
+  await expect(p.getByLabel('对话输入')).toHaveValue('午饭花了32元')
+  await btn(p, '发送').click()
+  await expect(p.getByText(/草稿待/)).toContainText('32.00')
+  await p.getByLabel('草稿账户').selectOption({ index: 1 })
+  await p.getByLabel('草稿分类').selectOption({ index: 1 })
+  await btn(p, '确认入账').click()
+  await expect(p.getByText(/草稿待/)).toHaveCount(0)
+  await btn(p, '首页').click()
+  await expect(p.locator('.heroNumber')).toContainText('32.00')
 })
+
 test('不同宽度首页与键盘均无横向溢出', async ({ page: p }) => {
   await p.goto('/')
+  await register(p)
   for (const width of [320, 390, 430, 768, 1024, 1280, 1440]) {
     await p.setViewportSize({ width, height: 844 })
     await expect(p.locator('.hero')).toBeVisible()

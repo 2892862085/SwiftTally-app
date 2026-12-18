@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react'
 import Papa from 'papaparse'
-import { commit, headings, parse, preview, rollback } from '@/lib/csv'
-import { byTime, cost, id, income, monthOf, sum, type Item } from '@/lib/ledger'
+import { headings, parse, preview } from '@/lib/csv'
+import { cost, income, sum, type Item } from '@/lib/ledger'
+import * as api from '@/lib/api'
 import { useApp } from './context'
 import { Modal } from './UI'
 
@@ -28,22 +29,26 @@ export function exportCsv(rows: Item[], shared: boolean) {
   )
 }
 export function Importer() {
-  const { book, now, update, close, setMonth, money } = useApp()
+  const { book, now, close, money, index, act } = useApp()
   const [file, setFile] = useState<ReturnType<typeof parse>>()
   const [columns, setColumns] = useState<number[]>([]),
     [error, setError] = useState('')
   const [changed, setChanged] = useState<number[]>([])
   const [confirm, setConfirm] = useState(false)
-  const batch = book.entries.findLast((e) => e.batch && e.status !== '已作废')?.batch
+  // 远端导入：本地只负责读文件与列映射，预检/入账/撤回都由服务端负责
+  const [remoteBatch, setRemoteBatch] = useState<api.ImportBatch | null>(null)
+  const [busy, setBusy] = useState(false)
+  const lastKey = 'swift:import:' + index.bookId
+  const [lastBatch, setLastBatch] = useState<string>(() => localStorage.getItem(lastKey) || '')
   const list = useMemo(() => (file ? preview(book, file.rows, columns, now) : []), [file, columns, book, now])
   const selected = list.filter((r) => r.entry && r.select !== changed.includes(r.index)).map((r) => r.entry!)
   const duplicates = list.filter((r) => r.reason === '重复').length
   return (
     <Modal title="导入账单" wide>
       <div className="stack">
-        <small>CSV 仅在本机解析。新账户余额待补，提交前请核对各列。</small>
-        <a className="link" download href="/sample.csv">
-          下载 10 笔样例 CSV
+        <small>文件在浏览器里解析，预检与入账由服务端处理。</small>
+        <a className="link" download href="/template.csv">
+          下载 CSV 导入模板
         </a>
         <input
           type="file"
@@ -55,6 +60,7 @@ export function Importer() {
             setFile(undefined)
             setError('')
             setChanged([])
+            setRemoteBatch(null)
             try {
               const buffer = await value.arrayBuffer()
               let text = ''
@@ -82,6 +88,7 @@ export function Importer() {
                   <select
                     value={columns[i]}
                     onChange={(e) => {
+                      setRemoteBatch(null)
                       setColumns(columns.map((v, j) => (j === i ? Number(e.target.value) : v)))
                       setChanged([])
                     }}
@@ -109,13 +116,14 @@ export function Importer() {
                     type="checkbox"
                     disabled={!r.entry}
                     checked={!!r.entry && r.select !== changed.includes(r.index)}
-                    onChange={() =>
+                    onChange={() => {
+                      setRemoteBatch(null)
                       setChanged(
                         changed.includes(r.index)
                           ? changed.filter((i) => i !== r.index)
                           : [...changed, r.index],
                       )
-                    }
+                    }}
                   />
                   <span className="grow">
                     {r.label}
@@ -127,42 +135,110 @@ export function Importer() {
                 </label>
               ))}
             </div>
-            <button
-              className="primary"
-              disabled={!selected.length}
-              onClick={() => {
-                if (update((b) => commit(b, selected, id()), '已导入 ' + selected.length + ' 条流水', true)) {
-                  setMonth(monthOf([...selected].sort(byTime)[0].time))
-                  close()
-                }
-              }}
-            >
-              导入所选 {selected.length} 条
-            </button>
+            <div className="stack">
+              <button
+                className="primary"
+                disabled={busy || !selected.length}
+                onClick={async () => {
+                  setBusy(true)
+                  setError('')
+                  try {
+                    const rows: api.ImportRow[] = []
+                    for (const [i, e] of selected.entries()) {
+                      rows.push({
+                        row_no: i + 1,
+                        occurred_at: e.time + ':00+08:00',
+                        kind: e.kind === '收入' ? 'income' : e.kind === '转账' ? 'transfer' : 'expense',
+                        amount_minor: e.amount,
+                        account_name: e.account || undefined,
+                        to_account_name: e.to || undefined,
+                        category_name: e.category || undefined,
+                        merchant: e.title,
+                        external_id: e.id,
+                      })
+                    }
+                    const firstAccount = selected.find((e) => e.account)?.account || ''
+                    const b = await api.imports.preview(index.bookId, {
+                      source: 'csv',
+                      source_account_id: index.accountId[firstAccount] || '',
+                      rows,
+                    })
+                    setRemoteBatch(b)
+                  } catch (err) {
+                    setError(api.isApiError(err) ? err.message : '预检失败')
+                  } finally {
+                    setBusy(false)
+                  }
+                }}
+              >
+                {busy ? '服务端预检中…' : '服务端预检（' + selected.length + ' 行）'}
+              </button>
+              {remoteBatch && (
+                <>
+                  <div className="notice">
+                    批次 {remoteBatch.id.slice(-8)} · {remoteBatch.state} · 支出{' '}
+                    {money(remoteBatch.expense_minor || 0)} · 收入 {money(remoteBatch.income_minor || 0)}
+                  </div>
+                  <div className="max-h-72 overflow-auto">
+                    {(remoteBatch.rows || []).map((r) => (
+                      <div key={r.row_no} className="py-1">
+                        第 {r.row_no} 行 ·{' '}
+                        {r.state === 'ready'
+                          ? '可导入'
+                          : r.state === 'duplicate'
+                            ? '重复，忽略'
+                            : '无效，忽略'}
+                        {r.message ? ' · ' + r.message : ''}
+                      </div>
+                    ))}
+                  </div>
+                  <button
+                    className="primary"
+                    disabled={busy || !(remoteBatch.rows || []).some((r) => r.state === 'ready')}
+                    onClick={async () => {
+                      const actions = (remoteBatch.rows || []).map((r) => ({
+                        row_no: r.row_no,
+                        action: (r.state === 'ready' ? 'keep' : 'skip') as 'keep' | 'skip',
+                      }))
+                      const ok = await act(async () => {
+                        await api.imports.commit(index.bookId, remoteBatch.id, actions, remoteBatch.version)
+                        return undefined
+                      }, '已导入')
+                      if (ok) {
+                        localStorage.setItem(lastKey, remoteBatch.id)
+                        setLastBatch(remoteBatch.id)
+                        close()
+                      }
+                    }}
+                  >
+                    提交入账（仅导入可入账行）
+                  </button>
+                </>
+              )}
+            </div>
           </>
         )}
-        {batch && (
+        {lastBatch && (
           <button
             className="danger"
-            onClick={() => {
+            onClick={async () => {
               if (!confirm) {
                 setConfirm(true)
                 return
               }
-              const skipped = rollback(structuredClone(book), batch)
-              if (
-                update(
-                  (b) => {
-                    rollback(b, batch)
-                  },
-                  '已撤回可回退的流水，保留 ' + skipped + ' 笔已编辑或关联的记录',
-                  true,
-                )
-              )
+              const ok = await act(async () => {
+                const cur = await api.imports.get(index.bookId, lastBatch)
+                await api.imports.rollback(index.bookId, lastBatch, cur.version)
+                return undefined
+              }, '已撤回最近一批导入')
+              if (ok) {
+                localStorage.removeItem(lastKey)
+                setLastBatch('')
                 close()
+              }
             }}
           >
-            {confirm ? '确认撤回未编辑且无关联的记录' : '撤回最近一批导入'}
+            {confirm ? '确认撤回最近一批导入' : '撤回最近一批导入'}
           </button>
         )}
       </div>

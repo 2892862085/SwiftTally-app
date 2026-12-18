@@ -5,27 +5,26 @@ import {
   cents,
   claimLeft,
   cost,
-  days,
   fmt,
   id,
   income,
-  invalidate,
   isBack,
   left,
   movement,
-  pad,
   raw,
-  saveEntry,
   sum,
   together,
   types,
   type Kind,
 } from '@/lib/ledger'
+import { CalendarDays, DateField } from './Calendar'
 import { useApp } from './context'
 import { DaysList, Empty, EntryRow, Field, Form, Info, Modal, Segment } from './UI'
 import { exportCsv } from './Csv'
+import * as api from '@/lib/api'
+import { postItem, restoreItem, voidItem } from '@/lib/remote'
 export function Entries() {
-  const { book, filters, open, report: r, month, money, hidden } = useApp()
+  const { book, filters, open, report: r, month, setMonth, money, hidden } = useApp()
   const [keyword, setKeyword] = useState(''),
     [cat, setCat] = useState(filters.category || ''),
     [account, setAccount] = useState(filters.account || ''),
@@ -35,7 +34,8 @@ export function Entries() {
     [source, setSource] = useState(''),
     [sort, setSort] = useState(false)
   const [view, setView] = useState('列表'),
-    [day, setDay] = useState(filters.day || '')
+    [selectedDay, setDay] = useState(filters.day || '')
+  const day = selectedDay.startsWith(month) ? selectedDay : ''
   const [show, setShow] = useState(Boolean(cat || account || kind))
   const rows = r.rows.filter(
     (e) =>
@@ -50,7 +50,7 @@ export function Entries() {
       (!max || e.amount <= Math.round(+max * 100)) &&
       (!source || (e.source || '手记') === source),
   )
-  const visible = rows.filter((e) => !day.startsWith(month) || e.time.startsWith(day))
+  const visible = day ? rows.filter((e) => e.time.startsWith(day)) : rows
   function clear() {
     setKeyword('')
     setCat('')
@@ -62,7 +62,6 @@ export function Entries() {
     setDay('')
     setSort(false)
   }
-  const calendar = Array.from({ length: days(month) }, (_, i) => month + '-' + pad(i + 1))
   return (
     <section className="card stack">
       <div className="between">
@@ -144,31 +143,34 @@ export function Entries() {
       )}
       <Segment values={['列表', '日历']} current={view} choose={setView} />
       {view === '日历' && (
-        <div className="calendar">
-          {Array.from('一二三四五六日').map((d) => (
-            <small key={d}>{d}</small>
-          ))}
-          {calendar.map((d, i) => {
-            const entries = rows.filter((e) => e.time.startsWith(d)),
-              v = sum(entries, cost),
-              earned = sum(entries, income)
+        <CalendarDays
+          month={month}
+          changeMonth={setMonth}
+          showMonths={() => open({ kind: 'month' })}
+          selected={day}
+          select={(d) => setDay(day === d ? '' : d)}
+          detail={(d) => {
+            const entries = rows.filter((e) => e.time.startsWith(d))
+            const v = sum(entries, cost)
+            const earned = sum(entries, income)
             const bill = r.bills.some((b) => b.due === d)
+            const value = v || earned
+            const prefix = v ? '' : '+'
+            const amount = hidden || !value ? '' : prefix + fmt(value, true)
             return (
-              <button
-                key={d}
-                style={!i ? { gridColumnStart: new Date(d).getUTCDay() || 7 } : {}}
-                aria-pressed={day === d}
-                onClick={() => setDay(day === d ? '' : d)}
-              >
-                {i + 1}
-                {bill && <i />}
-                <small>{hidden ? '' : v ? fmt(v, true) : earned ? '+' + fmt(earned, true) : ''}</small>
-              </button>
+              <>
+                {bill && <i className="dueDot" aria-label="待缴账单" role="img" />}
+                <small className={v ? 'dayCost' : 'dayIncome'} title={amount}>
+                  {amount && Math.abs(value) >= 1_000_000
+                    ? prefix + Number((value / 1_000_000).toFixed(1)) + '万'
+                    : amount}
+                </small>
+              </>
             )
-          })}
-        </div>
+          }}
+        />
       )}
-      {day.startsWith(month) && (
+      {day && (
         <button className="link" onClick={() => setDay('')}>
           {day} · 查看整月
         </button>
@@ -208,9 +210,22 @@ export function Entries() {
   )
 }
 export function Detail({ id: entryId }: { id: string }) {
-  const { book, now, open, close, money, update, hidden } = useApp()
-  const e = book.entries.find((r) => r.id === entryId)!
+  const { book, now, open, close, money, hidden, index, act } = useApp()
+  const found = book.entries.find((r) => r.id === entryId)
   const [confirm, setConfirm] = useState(false)
+  const [refund, setRefund] = useState(false)
+  // 流水可能刚被作废或移到别的账本，此时本地已查不到，提示后关闭而不是崩溃
+  if (!found) {
+    return (
+      <Modal title="流水详情">
+        <p className="notice">这笔流水已不在当前账本，可能已作废或被移除。</p>
+        <button className="primary" onClick={close}>
+          关闭
+        </button>
+      </Modal>
+    )
+  }
+  const e = found
   const remaining = left(book, e),
     shared = book.shared
   const linked = active(book).filter((x) => x.origin === e.id || e.origin === x.id)
@@ -228,50 +243,33 @@ export function Detail({ id: entryId }: { id: string }) {
       },
     })
   }
-  function approve(accept: boolean) {
-    if (
-      update(
-        (b) => {
-          const original = e.source?.startsWith('更正 ') ? e.source.slice(3) : undefined
-          if (accept && original) saveEntry(b, { ...e, id: original, source: '手记', status: undefined })
-          saveEntry(b, { ...e, status: accept && !original ? undefined : '已作废' })
-        },
-        accept ? '已确认入账' : '已取消',
-        true,
-      )
-    )
-      close()
-  }
-  const [refund, setRefund] = useState(false)
   if (refund)
     return (
       <Modal title="记录共同退款" onClose={() => setRefund(false)}>
         <Form
           submit="确认记录退款"
-          onSave={(data) => {
+          onSave={async (data) => {
             const amount = cents(String(data.get('amount')))
             const paid = data.get('receiver') === '我' ? amount : 0
             const time = String(data.get('date'))
-            if (
-              update(
-                (b) =>
-                  saveEntry(b, {
-                    id: id(),
-                    kind: '退款',
-                    amount,
-                    account: '',
-                    category: e.category,
-                    title: e.title + '退款',
-                    origin: e.id,
-                    time,
-                    paid,
-                    source: '手记',
-                  }),
-                '已记录退款',
-                true,
-              )
+
+            const ok = await act(
+              () =>
+                postItem(index, {
+                  id: id(),
+                  kind: '退款',
+                  amount,
+                  account: '',
+                  category: e.category,
+                  title: e.title + '退款',
+                  origin: e.id,
+                  time,
+                  paid,
+                  source: '手记',
+                }),
+              '已记录退款',
             )
-              close()
+            if (ok) close()
           }}
         >
           <small>
@@ -281,14 +279,12 @@ export function Detail({ id: entryId }: { id: string }) {
             <input name="amount" inputMode="decimal" required defaultValue={raw(remaining)} />
           </Field>
           <Field title="实际收到退款的人">
-            <select name="receiver" defaultValue={e.paid ? '我' : '阿遥'}>
+            <select name="receiver" defaultValue={e.paid ? '我' : '对方'}>
               <option>我</option>
-              <option>阿遥</option>
+              <option>对方</option>
             </select>
           </Field>
-          <Field title="到账时间">
-            <input name="date" type="datetime-local" required defaultValue={now} min={e.time} max={now} />
-          </Field>
+          <DateField label="到账时间" withTime name="date" defaultValue={now} min={e.time} max={now} />
         </Form>
       </Modal>
     )
@@ -309,7 +305,7 @@ export function Detail({ id: entryId }: { id: string }) {
             <>
               <Info label={isBack(e) ? '我收到退款' : '我实付'}>{money(e.paid!)}</Info>
               <Info label={isBack(e) ? '我的应担冲回' : '我承担'}>{money(e.share!)}</Info>
-              <Info label="阿遥承担">{money(e.amount - e.share!)}</Info>
+              <Info label="对方承担">{money(e.amount - e.share!)}</Info>
               <Info label={together(book).net >= 0 ? '整本应收' : '整本应付'}>
                 {money(Math.abs(together(book).net))}
               </Info>
@@ -350,8 +346,15 @@ export function Detail({ id: entryId }: { id: string }) {
                 {!shared && !v.status && (
                   <button
                     className="link"
-                    onClick={() => {
-                      if (update((b) => saveEntry(b, v), '已恢复第 ' + (i + 1) + ' 版', true)) close()
+                    onClick={async () => {
+                      const revision = Number((v as { version?: number }).version ?? i + 1)
+                      if (
+                        await act(
+                          () => restoreItem(index, e.id, revision, '恢复历史版本'),
+                          '已恢复第 ' + (i + 1) + ' 版',
+                        )
+                      )
+                        close()
                     }}
                   >
                     恢复第 {i + 1} 版
@@ -364,21 +367,7 @@ export function Detail({ id: entryId }: { id: string }) {
         {!book.archived &&
           !hidden &&
           (e.status ? (
-            <>
-              {e.status === '待确认' && (
-                <p className="notice">等待阿遥核对。本机仅模拟对方确认，不会向外发送。</p>
-              )}
-              <button
-                className="primary"
-                disabled={e.status === '待发生' && e.time > now}
-                onClick={() => approve(true)}
-              >
-                {e.status === '待确认' ? '模拟阿遥确认' : '确认已发生'}
-              </button>
-              <button className="soft" onClick={() => approve(false)}>
-                取消待办
-              </button>
-            </>
+            <p className="notice">{e.status === '已作废' ? '这笔流水已作废。' : '请在消息中心处理待办。'}</p>
           ) : (
             <>
               <div className="grid grid-cols-2 gap-2">
@@ -431,22 +420,21 @@ export function Detail({ id: entryId }: { id: string }) {
                 {!shared && !e.origin && (
                   <button
                     className="soft"
-                    onClick={() => {
-                      if (
-                        update((b) => {
-                          b.templates.push({
-                            title: e.title,
-                            category: e.category,
-                            account: e.account,
-                            to: e.to,
-                            amount: e.amount,
-                            kind: e.kind,
-                            id: id(),
-                            time: now,
-                          })
-                        }, '已加入常用模板')
+                    onClick={async () => {
+                      const categoryId = index.categoryId[e.category]
+                      if (!categoryId) return
+                      const ok = await act(
+                        () =>
+                          api.entries.createTemplate(index.bookId, {
+                            name: e.title || e.category || '模板',
+                            kind: e.kind === '收入' ? 'income' : 'expense',
+                            category_id: categoryId,
+                            account_id: e.account ? index.accountId[e.account] : undefined,
+                            amount_minor: e.amount || undefined,
+                          }),
+                        '已加入常用模板',
                       )
-                        close()
+                      if (ok) close()
                     }}
                   >
                     存为模板
@@ -455,14 +443,16 @@ export function Detail({ id: entryId }: { id: string }) {
                 {shared && (
                   <button
                     className="soft"
-                    onClick={() => {
-                      if (
-                        update((b) => {
-                          saveEntry(b, { ...e, disputed: !e.disputed })
-                          invalidate(b)
-                        }, '已更新异议状态')
+                    onClick={async () => {
+                      const version = index.entryVersion[e.id] ?? 1
+                      const ok = await act(
+                        () =>
+                          e.disputed
+                            ? api.shared.resolveDispute(index.bookId, e.id, version)
+                            : api.shared.raiseDispute(index.bookId, e.id, '对金额或分摊有异议', version),
+                        e.disputed ? '已解除异议' : '已标记异议',
                       )
-                        close()
+                      if (ok) close()
                     }}
                   >
                     {e.disputed ? '解除异议' : '标记异议'}
@@ -475,8 +465,8 @@ export function Detail({ id: entryId }: { id: string }) {
                     作废后将冲回余额、预算和目标的相关变动。
                     <button
                       className="danger block"
-                      onClick={() => {
-                        if (update((b) => saveEntry(b, { ...e, status: '已作废' }), '已作废', true)) close()
+                      onClick={async () => {
+                        if (await act(() => voidItem(index, e.id, '用户作废'), '已作废')) close()
                       }}
                     >
                       确认作废

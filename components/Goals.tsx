@@ -1,11 +1,14 @@
 import { useState } from 'react'
 import { CalendarBlank, CaretRight, CheckCircle, Circle } from '@phosphor-icons/react'
-import { active, cents, dayLabel, free, id, raw, reserve, spentOn, sum, type Goal } from '@/lib/ledger'
-import { payDates, sampleInput, simulate, type Forecast } from '@/lib/forecast'
+import { active, cents, dayLabel, free, raw, reserve, spentOn, sum, type Goal } from '@/lib/ledger'
+import { payDates, simulate, type Forecast } from '@/lib/forecast'
+import { DateField } from './Calendar'
 import { useApp } from './context'
 import { Add, Bar, Empty, EntryRow, Field, Form, Info, Modal, Segment } from './UI'
 import { Cat } from './Art'
 import { GoalCard } from './Home'
+import * as api from '@/lib/api'
+import { goalStateToApi, toApiDate } from '@/lib/remote'
 const modes = ['轻松', '按期', '提前']
 export function Goals() {
   const { book, open } = useApp()
@@ -23,7 +26,7 @@ export function Goals() {
       <Segment current={tab} values={['进行中', '已达成', '已归档']} choose={setTab} />
       {list.map((g) => (
         <div key={g.id}>
-          {g.state !== '进行中' && <small>{g.state === '待确认' ? '等待阿遥确认' : g.state}</small>}
+          {g.state !== '进行中' && <small>{g.state === '待确认' ? '等待对方确认' : g.state}</small>}
           <GoalCard goal={g} />
         </div>
       ))}
@@ -40,31 +43,33 @@ export function Goals() {
   )
 }
 export function GoalEditor() {
-  const { book, close, today, update } = useApp()
+  const { book, close, today, index, act } = useApp()
   const [mode, setMode] = useState('我要攒钱')
   return (
     <Modal title="新建目标">
       <Form
-        onSave={(d) => {
+        onSave={async (d) => {
           const name = String(d.get('name')).trim(),
             target = d.has('target') ? cents(String(d.get('target'))) : 0,
             cap = d.has('cap') ? cents(String(d.get('cap'))) : 0
           if (!name) throw Error('请填写目标名称')
-          const g: Goal = {
-            name,
-            target,
-            cap,
-            id: id(),
-            start: String(d.get('start')),
-            deadline: String(d.get('deadline')),
-            events: [],
-            state: book.shared ? '待确认' : '进行中',
-            ratio: book.shared ? Number(d.get('ratio')) : undefined,
-          }
-          if (g.deadline && g.start > g.deadline) throw Error('截止日不能早于开始日期')
-          if (update((b) => b.goals.push(g), book.shared ? '已加入共同确认清单' : '已创建目标', true)) close()
+          const start = String(d.get('start'))
+          const deadline = String(d.get('deadline'))
+          if (deadline && start > deadline) throw Error('截止日不能早于开始日期')
+
+          // 后端现状：mode 取 saving / spending / combo，无 start_on
+          const apiMode: api.GoalMode =
+            mode === '我要攒钱' ? 'saving' : mode === '控制开销' ? 'spending' : 'combo'
+          const body: api.GoalInput = { name, mode: apiMode, target_minor: target, priority: 0 }
+          if (apiMode !== 'saving') body.cap_minor = cap
+          if (deadline) body.deadline = deadline
+          const ok = await act(
+            () => api.goals.create(index.bookId, body),
+            book.shared ? '已加入共同确认清单' : '已创建目标',
+          )
+          if (ok) close()
         }}
-        submit={book.shared ? '请阿遥确认' : '创建目标'}
+        submit={book.shared ? '请对方确认' : '创建目标'}
       >
         <Segment values={['我要攒钱', '控制开销', '先攒后花']} current={mode} choose={setMode} />
         <Field title="目标名称">
@@ -81,12 +86,8 @@ export function GoalEditor() {
           </Field>
         )}
         <div className="grid grid-cols-2 gap-3">
-          <Field title="开始日期">
-            <input type="date" name="start" required defaultValue={today} />
-          </Field>
-          <Field title="截止日（可选）">
-            <input name="deadline" type="date" />
-          </Field>
+          <DateField label="开始日期" name="start" defaultValue={today} />
+          <DateField label="截止日（可选）" name="deadline" clearable />
         </div>
         {book.shared && (
           <Field title="我承诺的出资比例 (%)">
@@ -127,21 +128,17 @@ function GoalBanner({ g }: { g: Goal }) {
   )
 }
 export function GoalDetails({ id }: { id: string }) {
-  const { book, open, update, money, close } = useApp()
+  const { book, open, money, close, index, act } = useApp()
   const g = book.goals.find((x) => x.id === id)!
   const saved = reserve(book, g),
     entries = active(book).filter((e) => e.goal === id)
-  const change = (state: Goal['state']) => {
-    if (
-      update(
-        (b) => {
-          b.goals.find((x) => x.id === id)!.state = state
-        },
-        '目标已更新',
-        true,
-      )
+  const change = async (state: Goal['state']) => {
+    const version = index.goalVersion[id] ?? 1
+    const ok = await act(
+      () => api.goals.update(index.bookId, id, { state: goalStateToApi(state) }, version),
+      '目标已更新',
     )
-      close()
+    if (ok) close()
   }
   return (
     <Modal title="目标详情">
@@ -155,14 +152,14 @@ export function GoalDetails({ id }: { id: string }) {
         {book.shared &&
           !!g.target &&
           [false, true].map((other) => (
-            <Info key={String(other)} label={(other ? '阿遥' : '我') + '已留 / 承诺'}>
+            <Info key={String(other)} label={(other ? '对方' : '我') + '已留 / 承诺'}>
               {money(
                 sum(
                   g.events.filter((e) => !!e.other === other),
                   (e) => e.amount,
                 ),
               )}{' '}
-              / {money(Math.round((g.target * (other ? 100 - g.ratio! : g.ratio!)) / 100))}
+              / {money(Math.round((g.target * (other ? 100 - (g.ratio ?? 50) : g.ratio!)) / 100))}
             </Info>
           ))}
         {g.plan && (
@@ -179,9 +176,7 @@ export function GoalDetails({ id }: { id: string }) {
         )}
         {!book.archived &&
           (g.state === '待确认' ? (
-            <button className="primary" onClick={() => change('进行中')}>
-              模拟阿遥确认
-            </button>
+            <p className="notice">等待对方在消息中心确认。</p>
           ) : g.state === '归档' ? (
             <button className="soft" onClick={() => change('进行中')}>
               重新开启
@@ -228,7 +223,7 @@ export function GoalDetails({ id }: { id: string }) {
           ))}
         <h3>目标记录</h3>
         {g.events.map((e, i) => (
-          <Info key={i} label={e.date + ' · ' + (e.account || (e.other ? '阿遥' : '我'))}>
+          <Info key={i} label={e.date + ' · ' + (e.account || (e.other ? '对方' : '我'))}>
             {e.amount > 0 ? '存入' : '取回'} {money(Math.abs(e.amount))}
           </Info>
         ))}
@@ -241,7 +236,7 @@ export function GoalDetails({ id }: { id: string }) {
   )
 }
 export function ReserveEditor({ id, take }: { id: string; take?: boolean }) {
-  const { book, update, close, today, money } = useApp()
+  const { book, close, today, money, index, act } = useApp()
   const g = book.goals.find((g) => g.id === id)!
   const [account, setAccount] = useState(
     book.accounts.find((a) => reserve(book, g, a.name) > 0)?.name || book.accounts[0]?.name || '',
@@ -258,24 +253,31 @@ export function ReserveEditor({ id, take }: { id: string; take?: boolean }) {
   return (
     <Modal title={(take ? '取回' : '存入') + ' · ' + g.name}>
       <Form
-        onSave={(d) => {
+        onSave={async (d) => {
           const amount = cents(val)
           if (available === null || ((take || !book.shared) && amount > available))
             throw Error(
               available === null ? '请先补录账户余额' : '超过上限，最多 ' + money(Math.max(0, available)),
             )
-          if (
-            update(
-              (b) => {
-                b.goals
-                  .find((g) => g.id === id)!
-                  .events.push({ account, date: String(d.get('date')), amount: take ? -amount : amount })
-              },
-              take ? '已释放预留' : '已记录预留，账户余额不变',
-              true,
-            )
+
+          const version = index.goalVersion[id] ?? 1
+          const accountId = index.accountId[account]
+          const ok = await act(
+            () =>
+              api.goals.recordEvent(
+                index.bookId,
+                id,
+                {
+                  type: take ? 'release' : book.shared ? 'declare' : 'reserve',
+                  amount_minor: amount,
+                  occurred_at: toApiDate(String(d.get('date'))),
+                  ...(book.shared || !accountId ? {} : { account_id: accountId }),
+                },
+                version,
+              ),
+            take ? '已释放预留' : '已记录预留，账户余额不变',
           )
-            close()
+          if (ok) close()
         }}
         submit={take ? '确认取回' : '确认已存'}
       >
@@ -301,9 +303,7 @@ export function ReserveEditor({ id, take }: { id: string; take?: boolean }) {
               : ''}
           </small>
         )}
-        <Field title="日期">
-          <input type="date" name="date" required defaultValue={today} max={today} />
-        </Field>
+        <DateField label="日期" name="date" defaultValue={today} max={today} />
       </Form>
     </Modal>
   )
@@ -320,12 +320,11 @@ const inputLabels: Record<keyof Forecast, string> = {
   loss: '首期收入减少',
 }
 export function Planner({ id }: { id: string }) {
-  const { space, book, today, open, update, money, demo } = useApp()
+  const { space, book, today, open, money, savePlan } = useApp()
   const g = book.goals.find((g) => g.id === id)!
-  const sample = demo && id === 'computer'
   const [mode, setMode] = useState(g.plan?.mode ?? 1),
     [adjust, setAdjust] = useState(false)
-  const [data, setData] = useState<Forecast | null>(sample ? sampleInput : null)
+  const [data, setData] = useState<Forecast | null>(null)
   const [payday, setPayday] = useState(space.payday),
     [deadline, setDeadline] = useState(g.deadline)
   const [adopted, setAdopted] = useState(false)
@@ -347,11 +346,14 @@ export function Planner({ id }: { id: string }) {
         <Form
           submit="重新试算"
           onSave={(d) => {
-            const vals = { ...sampleInput }
-            for (const k of Object.keys(vals) as (keyof Forecast)[]) vals[k] = cents(String(d.get(k)), true)
+            const end = String(d.get('deadline') || '')
+            if (!end || end < today) throw Error('请选择今天或之后的试算截止日')
+            const vals = {} as Forecast
+            for (const k of Object.keys(inputLabels) as (keyof Forecast)[])
+              vals[k] = cents(String(d.get(k)), true)
             setData(vals)
             setPayday(Number(d.get('day')))
-            setDeadline(String(d.get('deadline')))
+            setDeadline(end)
             setAdopted(false)
             setAdjust(false)
           }}
@@ -361,9 +363,7 @@ export function Planner({ id }: { id: string }) {
             <Field title="每月发薪日">
               <input required type="number" min="1" max="31" name="day" defaultValue={payday} />
             </Field>
-            <Field title="试算截止日">
-              <input type="date" name="deadline" required min={today} defaultValue={deadline} />
-            </Field>
+            <DateField label="试算截止日" name="deadline" min={today} defaultValue={deadline} />
             {(Object.keys(inputLabels) as (keyof Forecast)[]).map((k) => (
               <Field key={k} title={inputLabels[k]}>
                 <input
@@ -426,14 +426,8 @@ export function Planner({ id }: { id: string }) {
               <p className="error">本期暂停存入，预计比保留额少 {money(data.floor - first.low, true)}。</p>
             ) : null}
             <details>
-              <summary>
-                为什么{first.amount ? '建议留 ' + money(first.amount, true) : '本期暂缓'}？<CaretRight />
-              </summary>
-              <small>
-                {sample
-                  ? '独立演示样本，近三期工资与日常支出取中位数，调整以手填值为准。'
-                  : '按手动填写的每期金额估算。'}
-              </small>
+              <summary>为什么{first.amount ? '建议留 ' + money(first.amount, true) : '本期暂缓'}？</summary>
+              <small>按手动填写的每期金额估算。</small>
               {(Object.keys(inputLabels) as (keyof Forecast)[]).map((k) => (
                 <Info key={k} label={inputLabels[k]}>
                   {money(data[k], true)}
@@ -455,27 +449,15 @@ export function Planner({ id }: { id: string }) {
             </p>
             <small className="flex items-center gap-2">
               <CalendarBlank size={20} />
-              每月 {payday} 日站内提醒，资金由自己安排。
+              每月 {payday} 日存入，刷新页面后需重新试算。
             </small>
-            {sample && <small>电脑目标使用独立现金样本，不含个人账本流水。</small>}
             <button
               className="primary"
               disabled={!first.amount || book.archived || g.state !== '进行中'}
               onClick={() => {
                 if (adopted) return back()
-                if (
-                  update((b) => {
-                    const goal = b.goals.find((x) => x.id === id)!
-                    goal.plan = {
-                      mode,
-                      dates,
-                      amounts: selected.rows.map((r) => r.amount),
-                      saved,
-                      skipped: [],
-                    }
-                  }, '已采纳提醒计划，已存金额不变')
-                )
-                  setAdopted(true)
+                savePlan(id, { mode, dates, amounts: selected.rows.map((r) => r.amount), saved, skipped: [] })
+                setAdopted(true)
               }}
             >
               {adopted ? '查看计划' : '采用' + modes[mode] + '计划'}

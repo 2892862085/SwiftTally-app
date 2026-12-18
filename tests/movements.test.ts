@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { seed, exampleDate } from '../lib/data'
+import { seed, exampleDate } from './fixtures'
 import {
   active,
   balance,

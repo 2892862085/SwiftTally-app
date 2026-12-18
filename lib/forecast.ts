@@ -1,16 +1,15 @@
 import { anchor, monthOf, monthShift, shiftDay } from './ledger'
-export const sampleInput = {
-  cash: 250000,
-  income: 820000,
-  fixed: 310000,
-  living: 240000,
-  other: 65000,
-  annual: 40000,
-  extra: 135000,
-  floor: 190000,
-  loss: 0,
+export type Forecast = {
+  cash: number
+  income: number
+  fixed: number
+  living: number
+  other: number
+  annual: number
+  extra: number
+  floor: number
+  loss: number
 }
-export type Forecast = typeof sampleInput
 export function payDates(start: string, end: string, payday: number) {
   const dates: string[] = []
   for (let m = monthOf(start); m <= monthOf(end) && dates.length < 600; m = monthShift(m, 1)) {

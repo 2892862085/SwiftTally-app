@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import { Backspace, CaretDown, Check, Heart, Info as InfoIcon } from '@phosphor-icons/react'
 import {
   calculate,
@@ -10,16 +10,18 @@ import {
   monthOf,
   raw,
   reserve,
-  saveEntry,
   split,
   transfer,
   type Entry,
   type Item,
   type Kind,
 } from '@/lib/ledger'
-import { useApp } from './context'
+import { draftKey, useApp } from './context'
+import { DateField } from './Calendar'
 import { Cat } from './Art'
 import { Field, Info, Mark, Modal, Segment } from './UI'
+import * as api from '@/lib/api'
+import { postItem, reviseItem } from '@/lib/remote'
 
 export function EntryEditor({
   draft,
@@ -30,8 +32,8 @@ export function EntryEditor({
   edit?: Entry
   review?: boolean
 }) {
-  const { book, scope, demo, now, update, close, notify, open, setMonth, money } = useApp()
-  const cacheKey = 'swift:draft:' + demo + scope
+  const { book, user, now, close, notify, open, setMonth, money, index, act } = useApp()
+  const cacheKey = draftKey(user.id, index.bookId)
   const [cached] = useState(() =>
     !draft && !edit ? JSON.parse(sessionStorage.getItem(cacheKey) || 'null') : null,
   )
@@ -55,7 +57,7 @@ export function EntryEditor({
     [error, setError] = useState(''),
     [saved, setSaved] = useState('')
   const [payer, setPayer] = useState(
-    !edit || entry.paid === entry.amount ? '我' : !entry.paid ? '阿遥' : '双方',
+    !edit || entry.paid === entry.amount ? '我' : !entry.paid ? '对方' : '双方',
   )
   const [style, setStyle] = useState(edit && book.shared ? '指定金额' : '平摊')
   const [percent, setPercent] = useState('50'),
@@ -85,11 +87,15 @@ export function EntryEditor({
     setClaim('')
     setExpanded(false)
   }
+  // 会话失效会立即卸载编辑器，不能等关闭弹窗才保存输入。
+  useEffect(() => {
+    if (edit || draft) return
+    if (text || entry.title || entry.note) sessionStorage.setItem(cacheKey, JSON.stringify({ entry, text }))
+    else sessionStorage.removeItem(cacheKey)
+  }, [cacheKey, draft, edit, entry, text])
+
   function leave() {
-    if (!edit && !draft && (text || entry.title || entry.note)) {
-      sessionStorage.setItem(cacheKey, JSON.stringify({ entry, text }))
-      notify(book.name + ' · 草稿已暂存本页')
-    } else if (!edit && !draft) sessionStorage.removeItem(cacheKey)
+    if (!edit && !draft && (text || entry.title || entry.note)) notify(book.name + ' · 草稿已暂存本页')
     close()
   }
   let amount = 0,
@@ -99,7 +105,7 @@ export function EntryEditor({
   try {
     amount = calculate(text)
     if (book.shared) {
-      paidMinor = payer === '我' ? amount : payer === '阿遥' ? 0 : cents(paid, true)
+      paidMinor = payer === '我' ? amount : payer === '对方' ? 0 : cents(paid, true)
       if (paidMinor > amount) throw Error('实付超过总额')
       if (style === '平摊') myShare = split(amount, 1, 2, paidMinor > 0)
       else if (style === '按比例') myShare = split(amount, cents(percent, true), 10000, paidMinor > 0)
@@ -122,7 +128,7 @@ export function EntryEditor({
     input.current?.focus({ preventScroll: true })
   }
   const pending = book.shared && (payer !== '我' || style !== '平摊' || !!edit)
-  function save() {
+  async function save() {
     if (lock.current) return
     setError('')
     if (!amount || (issue && check)) {
@@ -154,12 +160,44 @@ export function EntryEditor({
       const message = row.status
         ? row.status === '待发生'
           ? '已加入待办'
-          : '已提交，等待阿遥确认'
+          : '已提交，等待对方确认'
         : edit
           ? '已保存更正'
           : row.title + ' ' + money(amount, true) + ' 已记入' + book.name
       lock.current = true
-      if (!update((b) => saveEntry(b, row), message, true)) {
+
+      // 远端：财务计算与入账都在 Go 账务服务完成
+      const ok = await act(async () => {
+        if (edit) {
+          const out = await reviseItem(index, edit.id, row, '用户更正')
+          return out.approval ? '已提交，等待对方确认' : '已保存更正'
+        }
+        const out = await postItem(index, row, {
+          // 同一次保存意图重试时复用同一幂等键，避免重复扣款
+          key: api.newIdempotencyKey(),
+          goalAmount: row.use ? Math.abs(row.use) : undefined,
+        })
+        if (out.approval) return '已提交，等待对方确认'
+        // 这笔是「记录实际缴费」：入账后把流水关联到本期账单，销掉对应待缴额
+        if (row.bill && out.receipt?.id) {
+          const occId = index.occurrenceId[row.bill]
+          if (occId) {
+            try {
+              await api.planning.matchOccurrence(
+                index.bookId,
+                occId,
+                { entry_id: out.receipt.id, amount_minor: row.amount },
+                index.occurrenceVersion[row.bill] ?? 1,
+              )
+            } catch {
+              // 入账已成功，关联失败时保留流水，之后可在账单详情里手动关联
+            }
+          }
+        }
+        if (out.receipt?.category_created) return message + '，已添加分类「' + row.category + '」'
+        return message
+      }, message)
+      if (!ok) {
         lock.current = false
         return
       }
@@ -186,7 +224,6 @@ export function EntryEditor({
         }, 350)
       } else {
         close()
-        if (book.shared && !row.status) open({ kind: 'detail', id: row.id })
       }
     } catch (err) {
       lock.current = false
@@ -220,7 +257,7 @@ export function EntryEditor({
             </button>
           </div>
           <div className="grid grid-cols-2 gap-3">
-            {['我', '阿遥'].map((name, i) => (
+            {['我', '对方'].map((name, i) => (
               <button
                 className="choice"
                 key={name}
@@ -238,7 +275,7 @@ export function EntryEditor({
               <Field title="我实付">
                 <input inputMode="decimal" value={paid} onChange={(e) => setPaid(e.target.value)} />
               </Field>
-              <Field title="阿遥实付">
+              <Field title="对方实付">
                 <input readOnly value={money(amount - paidMinor)} />
               </Field>
             </div>
@@ -248,7 +285,7 @@ export function EntryEditor({
           {style === '按比例' && (
             <div className="grid grid-cols-2 gap-3">
               {[0, 1].map((i) => (
-                <Field key={i} title={i ? '阿遥 (%)' : '我 (%)'}>
+                <Field key={i} title={i ? '对方 (%)' : '我 (%)'}>
                   <input
                     type="number"
                     min="0"
@@ -268,7 +305,7 @@ export function EntryEditor({
               <Field title="我承担">
                 <input value={mine} inputMode="decimal" onChange={(e) => setMine(e.target.value)} />
               </Field>
-              <Field title="阿遥承担">
+              <Field title="对方承担">
                 <input value={other} inputMode="decimal" onChange={(e) => setOther(e.target.value)} />
               </Field>
               <button
@@ -290,7 +327,7 @@ export function EntryEditor({
           ) : (
             <div className="card">
               <Info label="我承担">{money(myShare)}</Info>
-              <Info label="阿遥承担">{money(amount - myShare)}</Info>
+              <Info label="对方承担">{money(amount - myShare)}</Info>
               <div className="divider my-2" />
               <div className="between text-green font-bold">
                 <span>记账后，我{paidMinor >= myShare ? '应收' : '应付'}</span>
@@ -302,11 +339,11 @@ export function EntryEditor({
             <summary>
               <InfoIcon /> 对方可见分摊明细，个人账户保持私密。
             </summary>
-            <p>共享日期、金额、分类、公开用途、双方实付与应担。当前为本机体验。</p>
+            <p>共享日期、金额、分类、公开用途、双方实付与应担。私人备注仅自己可见。</p>
           </details>
           {err}
           <button className="primary" disabled={!!issue} onClick={save}>
-            {pending ? '请阿遥确认' : '确认记入情侣本'}
+            {pending ? '请对方确认' : '确认记入情侣本'}
           </button>
         </div>
       </Modal>
@@ -395,7 +432,7 @@ export function EntryEditor({
               </button>
             ))}
             {categories.length > 4 && (
-              <button onClick={() => setExpanded(!expanded)}>
+              <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
                 <span className="mark">
                   <CaretDown size={17} />
                 </span>
@@ -420,11 +457,12 @@ export function EntryEditor({
               ))}
             </select>
           )}
-          <input
-            type="datetime-local"
-            aria-label="发生时间"
+          <DateField
+            label="发生时间"
+            compact
+            withTime
             value={entry.time}
-            onChange={(e) => set({ time: e.target.value })}
+            onChange={(time) => set({ time })}
           />
         </div>
         {moving && (
@@ -446,7 +484,7 @@ export function EntryEditor({
             value={entry.title}
             onChange={(e) => set({ title: e.target.value })}
           />
-          <button onClick={() => setMore(!more)} className="link shrink-0">
+          <button aria-expanded={more} onClick={() => setMore(!more)} className="link shrink-0">
             {more ? '收起' : book.shared ? '关联目标' : '更多信息'}
             <CaretDown />
           </button>

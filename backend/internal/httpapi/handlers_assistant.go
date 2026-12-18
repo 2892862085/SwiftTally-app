@@ -468,12 +468,12 @@ func (s *Server) loadDraftView(r *http.Request, c service.Context,
 		"origin": origin, "missing": miss, "warnings": warn,
 		"expires_at": store.FormatTime(expires),
 	}
-	// 缺必填时不提供完整 data
-	if len(miss) == 0 {
-		var data map[string]any
-		if err := unmarshalJSONInto(input, &data); err == nil && data != nil {
-			out["data"] = data
-		}
+	// 不论是否缺项都返回已解析的 data：editDraft 要求整份 data，
+	// 若缺项时隐藏 data，前端（以及用户）拿不到助手已识别的金额/时间，就永远补不齐缺项。
+	// 缺什么由 missing 明示，confirmDraft 仍会因 missing 非空而拒绝入账。
+	var data map[string]any
+	if err := unmarshalJSONInto(input, &data); err == nil && data != nil {
+		out["data"] = data
 	}
 	if entryID.Valid {
 		out["entry_id"] = entryID.String

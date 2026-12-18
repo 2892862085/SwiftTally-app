@@ -16,7 +16,7 @@ import {
 import { dayLabel, monthOf, reserve, spentOn, together, days, type Goal } from '@/lib/ledger'
 import { useApp } from './context'
 import { Bar, DaysList, Empty, Mark, More } from './UI'
-import { Cat, Laptop } from './Art'
+import { Cat } from './Art'
 
 export function Hero() {
   const { book, space, report: r, hidden, money, toggle, go, month, today, open } = useApp()
@@ -60,7 +60,7 @@ export function Hero() {
       {book.shared ? (
         <div className="between herofig">
           <span>我承担 {money(totals.share)}</span>
-          <span>阿遥承担 {money(totals.total - totals.share)}</span>
+          <span>对方承担 {money(totals.total - totals.share)}</span>
         </div>
       ) : r.budget ? (
         <button onClick={() => go('budget')} className="w-full block">
@@ -182,7 +182,7 @@ export function GoalCard({ goal: g }: { goal: Goal }) {
             <h3>{g.name}</h3>
             <small>{g.deadline ? dayLabel(g.deadline) + ' 前' : '不限期'}</small>
           </div>
-          {g.id === 'computer' ? <Laptop /> : <Target size={48} weight="duotone" className="text-green" />}
+          <Target size={48} weight="duotone" className="text-green" />
         </div>
         <div className="between mb-2 mt-4 text-sm">
           <span>
@@ -257,8 +257,7 @@ export function Home() {
   const { space, report, go, open, month, today } = useApp()
   const [q, setQ] = useState('')
   function ask() {
-    if (q.trim()) sessionStorage.setItem('swift:question', q.trim())
-    go('assistant')
+    go('assistant', { question: q.trim() })
   }
   const rows = report.rows.filter((r, i, a) => i < 4 || r.time.slice(0, 10) === a[3]?.time.slice(0, 10))
   return (

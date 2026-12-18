@@ -1,10 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { seed, blank } from '../lib/data'
+import { seed, blank } from './fixtures'
 import { active, saveEntry, summary } from '../lib/ledger'
 import { commit, headings, parse, preview, rollback } from '../lib/csv'
-const { headers, rows } = parse(readFileSync('public/sample.csv', 'utf-8'))
+const { headers, rows } = parse(readFileSync('tests/sample.csv', 'utf-8'))
 const mapping = headings.map((h) => headers.indexOf(h))
 test('知识库样例文件重导与部分撤回', () => {
   const now = '2026-12-17T19:30'

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 	"time"
 
 	"github.com/2892862085/SwiftTally-app/backend/internal/domain"
@@ -354,10 +355,16 @@ func (l *Ledger) postSpendOrEarn(ctx context.Context, tx *store.Tx, c Context,
 
 	// 分摊
 	for _, s := range splits {
+		memberID, appErr := resolveMemberID(ctx, tx, c.BookID, s.MemberID)
+		if appErr != nil {
+			return nil, domain.ErrValidation("分摊成员不在本账本中").
+				WithField("/splits", "MEMBER_UNKNOWN", "member_id 不属于该账本")
+		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO splits (id, book_id, revision_id, member_id, paid_minor, share_minor)
 			 VALUES (?, ?, ?, ?, ?, ?)`,
-			store.NewID("spl"), c.BookID, revID, s.MemberID, s.PaidMinor, s.ShareMinor); err != nil {
+			store.NewID("spl"), c.BookID, revID, memberID, s.PaidMinor, s.ShareMinor); err != nil {
+			log.Printf("[entry] 写分摊失败 book=%s rev=%s member=%s: %v", c.BookID, revID, s.MemberID, err)
 			return nil, domain.NewError(domain.CodeTemporary, "写分摊失败")
 		}
 	}
@@ -669,6 +676,29 @@ func (l *Ledger) postPersonalDebt(ctx context.Context, tx *store.Tx, c Context,
 		ID: entryID, Status: "posted", Version: 1,
 		Impact: Impact{AccountDeltaMinor: &d, ExpenseDeltaMinor: 0},
 	}, nil
+}
+
+// resolveMemberID 把客户端给的成员标识归一成 members 表行 id。
+//
+// GET /books 的 members 返回的是成员的用户身份 id，而 splits、settlements 存的是
+// 成员行 id（外键约束在此）。两种写法都接受，客户端不必再为记一笔分账多查一次成员表；
+// 已退出的成员仍可写历史分账，因此第二次查询不再限制 state。
+func resolveMemberID(ctx context.Context, tx *store.Tx, bookID, given string) (string, *domain.AppError) {
+	var id string
+	err := tx.QueryRow(ctx,
+		`SELECT id FROM members WHERE book_id = ? AND (id = ? OR user_id = ?) AND state = 'active'`,
+		bookID, given, given).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	err = tx.QueryRow(ctx,
+		`SELECT id FROM members WHERE book_id = ? AND (id = ? OR user_id = ?)`,
+		bookID, given, given).Scan(&id)
+	if err != nil {
+		return "", domain.ErrValidation("分摊成员不属于该账本").
+			WithField("/splits", "MEMBER_UNKNOWN", "member_id 须为账本成员")
+	}
+	return id, nil
 }
 
 // validateSplits 校验共同本分摊。

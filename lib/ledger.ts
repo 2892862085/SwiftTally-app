@@ -35,6 +35,11 @@ export type Rule = {
   category: string
   monthly: boolean
   skipped: string[]
+  /**
+   * 远端账本专用：服务端 occurrence 已经算好的月度实缴与待缴（单位：分）。
+   * 本地模式没有该字段，仍按流水的 bill 关联推算。
+   */
+  adjust?: Record<string, { paid: number; left: number }>
 }
 export type Budget = { total: number; limits: Record<string, number> }
 export type Reservation = { date: string; amount: number; account: string; other?: boolean }
@@ -76,7 +81,14 @@ export type Item = {
   batch?: string
 }
 export type Entry = Item & { history?: Item[] }
-export type Settlement = { amount: number; state: '提议' | '已转' | '已结清' | '已失效'; date: string }
+export type Settlement = {
+  amount: number
+  state: '提议' | '已转' | '已结清' | '已失效'
+  date: string
+  /** 远端账本才有：服务端结算 id 与版本，用于 sent / confirm / reject。 */
+  id?: string
+  version?: number
+}
 export type Book = {
   name: string
   shared: boolean
@@ -166,11 +178,15 @@ export function occurrences(b: Book, month: string) {
       const due = anchor(month, Number(rule.first.slice(-2)))
       const key = rule.id + '/' + month
       if (due < rule.first || (!rule.monthly && due !== rule.first) || rule.skipped.includes(month)) return []
-      const paid = sum(
-        active(b).filter((e) => e.bill === key),
-        cost,
-      )
-      return [{ ...rule, key, due, paid, left: Math.max(0, rule.amount - paid) }]
+      // 远端：以服务端 occurrence 的状态为准；本地：按关联到本期账单的流水推算
+      const adj = rule.adjust?.[month]
+      const paid = adj
+        ? adj.paid
+        : sum(
+            active(b).filter((e) => e.bill === key),
+            cost,
+          )
+      return [{ ...rule, key, due, paid, left: adj ? adj.left : Math.max(0, rule.amount - paid) }]
     })
     .sort((a, b) => a.due.localeCompare(b.due))
 }

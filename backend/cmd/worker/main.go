@@ -37,8 +37,23 @@ type worker struct {
 	client       *http.Client
 }
 
-// tick 是两次轮询之间的间隔。
-const tick = time.Minute
+// defaultTick 是两次轮询之间的默认间隔。
+// 本地联调与自动测试用 ST_WORKER_TICK 缩短间隔（例如 2s），生产保持 1 分钟。
+const defaultTick = time.Minute
+
+// resolveTick 读取 ST_WORKER_TICK，非法值回落到默认间隔。
+func resolveTick() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("ST_WORKER_TICK"))
+	if raw == "" {
+		return defaultTick
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 200*time.Millisecond {
+		log.Printf("ST_WORKER_TICK=%q 非法，使用默认 %s", raw, defaultTick)
+		return defaultTick
+	}
+	return d
+}
 
 func main() {
 	driver := envOr("ST_DB_DRIVER", "postgres")
@@ -80,6 +95,7 @@ func main() {
 		cancel()
 	}()
 
+	tick := resolveTick()
 	log.Printf("worker 启动，轮询间隔 %s", tick)
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()

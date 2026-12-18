@@ -34,13 +34,13 @@ tags:
 - name: 通知与同步
   description: 站内消息按本人筛选，变更拉取须按账本连续应用。
 paths:
-  /api/v1/auth/challenges:
+  /api/v1/auth/register:
     post:
       tags:
       - 登录与偏好
-      operationId: sendLoginCode
-      summary: 发送登录验证码
-      description: 【公开】相同身份返回同形响应，限时、限次。验证码只经邮件送达。
+      operationId: register
+      summary: 注册并登录
+      description: 【公开】在同一事务创建用户、个人账本、钱包、默认分类和会话。邮箱不区分大小写。
       security: []
       x-permission: 公开
       x-milestone: A
@@ -51,31 +51,38 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/SendLoginCodeInput'
+              $ref: '#/components/schemas/Credentials'
       responses:
-        '202':
-          description: 请求成功，返回 Challenge
+        '201':
+          description: 请求成功，返回 Session
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Challenge'
+                $ref: '#/components/schemas/Session'
+          headers:
+            Set-Cookie:
+              description: 设置 st_session，会话轮换，HttpOnly、Secure、SameSite=Lax
+              schema:
+                type: string
         '400':
           $ref: '#/components/responses/E400'
-        '409':
-          $ref: '#/components/responses/E409'
+        '403':
+          $ref: '#/components/responses/E403'
         '422':
           $ref: '#/components/responses/E422'
-        '429':
-          $ref: '#/components/responses/E429'
+        '409':
+          $ref: '#/components/responses/E409'
         '503':
           $ref: '#/components/responses/E503'
-  /api/v1/auth/verify:
+      x-error-codes:
+        EMAIL_TAKEN: 409
+  /api/v1/auth/login:
     post:
       tags:
       - 登录与偏好
-      operationId: verifyLogin
-      summary: 验证邮箱并登录
-      description: 【公开】挑战单次使用。首次登录原子创建个人本、日常钱包与默认分类。重复验证不得重复建本。 特定错误码 INVALID_CODE。
+      operationId: login
+      summary: 邮箱密码登录
+      description: 【公开】验证邮箱和密码。连续输错 5 次后该账号暂停登录 10 分钟。
       security: []
       x-permission: 公开
       x-milestone: A
@@ -86,7 +93,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/VerifyLoginInput'
+              $ref: '#/components/schemas/Credentials'
       responses:
         '200':
           description: 请求成功，返回 Session
@@ -103,8 +110,8 @@ paths:
           $ref: '#/components/responses/E400'
         '401':
           $ref: '#/components/responses/E401'
-        '409':
-          $ref: '#/components/responses/E409'
+        '403':
+          $ref: '#/components/responses/E403'
         '422':
           $ref: '#/components/responses/E422'
         '429':
@@ -112,7 +119,7 @@ paths:
         '503':
           $ref: '#/components/responses/E503'
       x-error-codes:
-        INVALID_CODE: 401
+        INVALID_CREDENTIALS: 401
   /api/v1/session:
     get:
       tags:
@@ -9104,6 +9111,10 @@ components:
           type: string
           minLength: 1
           maxLength: 48
+        email:
+          type: string
+          format: email
+          description: 仅本人会话返回。
         avatar_url:
           type: string
           format: uri
@@ -9290,53 +9301,24 @@ components:
       - members
       - book_seq
       - version
-    SendLoginCodeInput:
+    Credentials:
       type: object
       properties:
         email:
           type: string
           format: email
           maxLength: 254
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 8
+          maxLength: 128
+          description: 注册时不能全为空白字符，保留首尾空格。
       additionalProperties: false
       required:
       - email
-    Challenge:
-      type: object
-      properties:
-        challenge_id:
-          type: string
-          minLength: 1
-          maxLength: 96
-          pattern: ^[A-Za-z0-9_-]+$
-        expires_at:
-          type: string
-          format: date-time
-        retry_after_seconds:
-          type: integer
-          minimum: 0
-          maximum: 9007199254740991
-      additionalProperties: false
-      required:
-      - challenge_id
-      - expires_at
-      - retry_after_seconds
-    VerifyLoginInput:
-      type: object
-      properties:
-        challenge_id:
-          type: string
-          minLength: 1
-          maxLength: 96
-          pattern: ^[A-Za-z0-9_-]+$
-        code:
-          type: string
-          minLength: 1
-          maxLength: 6
-          pattern: ^[0-9]{6}$
-      additionalProperties: false
-      required:
-      - challenge_id
-      - code
+      - password
     Preferences:
       type: object
       properties:
@@ -14853,7 +14835,7 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     E401:
-      description: SESSION_EXPIRED / INVALID_CODE，凭证或登录挑战无效
+      description: SESSION_EXPIRED / INVALID_CREDENTIALS，会话无效或邮箱密码错误
       content:
         application/json:
           schema:
@@ -14871,7 +14853,7 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     E409:
-      description: VERSION_CONFLICT / KEY_REUSED / STATE_CONFLICT，状态冲突
+      description: VERSION_CONFLICT / KEY_REUSED / STATE_CONFLICT / EMAIL_TAKEN，状态冲突
       content:
         application/json:
           schema:

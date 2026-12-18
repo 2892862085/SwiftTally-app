@@ -1,79 +1,17 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ArrowRight, CaretRight, Heart } from '@phosphor-icons/react'
-import { active, cents, dayLabel, monthOf, raw, reserve, together, type Item } from '@/lib/ledger'
-import { blank, emptyBook } from '@/lib/data'
+import { active, cents, dayLabel, raw, together, type Item } from '@/lib/ledger'
 import { useApp } from './context'
 import { Empty, EntryRow, Field, Form, Info, Modal, More, Mark } from './UI'
-import { Cat } from './Art'
 import { download, exportCsv } from './Csv'
-export function Start() {
-  const { enter } = useApp()
-  const [setup, setSetup] = useState(false)
-  return (
-    <main className="start">
-      <section className="card stack">
-        <Cat wink className="w-22" />
-        <h1>爪爪记账</h1>
-        <p>记录日常收支，和伴侣分账，为心愿存钱。</p>
-        {setup ? (
-          <Form
-            submit="创建个人本"
-            onSave={(d) => {
-              const s = blank(String(d.get('book')).trim() || '我的账本')
-              if (d.get('opening')) s.personal.accounts[0].opening = cents(String(d.get('opening')), true)
-              if (d.get('budget'))
-                s.personal.budgets[monthOf(new Date(Date.now() + 28800000).toISOString())] = {
-                  total: cents(String(d.get('budget'))),
-                  limits: {},
-                }
-              s.payday = Number(d.get('payday')) || 10
-              enter(false, s)
-            }}
-          >
-            <Field title="账本名称">
-              <input name="book" defaultValue="我的账本" maxLength={20} />
-            </Field>
-            <Field title="日常钱包期初余额（选填）">
-              <input name="opening" placeholder="余额待补" inputMode="decimal" />
-            </Field>
-            <Field title="月预算（选填）">
-              <input name="budget" inputMode="decimal" />
-            </Field>
-            <Field title="每月发薪日（选填）">
-              <input name="payday" type="number" min="1" max="31" placeholder="默认 10 日" />
-            </Field>
-          </Form>
-        ) : (
-          <button
-            className="primary"
-            onClick={() => (localStorage.getItem('swift:local:v1') ? enter(false) : setSetup(true))}
-          >
-            开始记账 <ArrowRight />
-          </button>
-        )}
-        <button className="soft" onClick={() => enter(true)}>
-          看看样例
-        </button>
-        <small>
-          本机体验版，无需登录。数据仅存于当前浏览器，清理站点数据会丢失记录。样例以独立副本试用。
-        </small>
-      </section>
-    </main>
-  )
-}
+import * as api from '@/lib/api'
 export function Settings() {
-  const { space, book, open, go, hidden, toggle, update, demo, reset } = useApp()
-  const [confirm, setConfirm] = useState(false)
+  const { space, book, open, go, hidden, toggle, user, logout, setPreference } = useApp()
   return (
     <div className="stack">
       <section className="card stack">
         <h2>设置</h2>
-        <div className="notice">
-          {demo ? '演示模式 · 独立样例副本' : '本机账本 · 数据仅保存在此浏览器'}
-          <button className="link" onClick={() => go('start')}>
-            {demo ? '开始记账' : '切换账本环境'} <ArrowRight />
-          </button>
-        </div>
+        <div className="notice">当前账号 · {user.email || user.display_name}</div>
         <div className="grid grid-cols-2 gap-2">
           {!book.shared && (
             <button className="soft" onClick={() => go('accounts')}>
@@ -92,34 +30,30 @@ export function Settings() {
         </div>
         <label className="between">
           隐藏金额
-          <input type="checkbox" checked={hidden} onChange={toggle} />
+          <input type="checkbox" className="preferenceSwitch" checked={hidden} onChange={toggle} />
         </label>
         {(['decorations', 'reminders', 'assistant'] as const).map((key, i) => (
           <label className="between" key={key}>
-            {['猫咪装饰', '站内提醒', '栗子助手（本地规则）'][i]}
+            {['猫咪装饰', '站内提醒', '栗子助手'][i]}
             <input
               type="checkbox"
+              className="preferenceSwitch"
               checked={space[key]}
-              onChange={() =>
-                update((_, s) => {
-                  s[key] = !s[key]
-                })
-              }
+              onChange={() => setPreference(key)}
             />
           </label>
         ))}
         <details>
           <summary>AI 与外部连接</summary>
-          <p>
-            本机使用固定规则解析金额与分类，输入不会发往外部模型。当前未接入 MCP 服务，没有已授权的 Agent。
-          </p>
+          <p>站内助手按账本隔离对话，外部 Agent 需在授权页逐本授权。</p>
         </details>
+        <button className="soft" onClick={logout}>
+          退出登录
+        </button>
       </section>
       <section className="card stack">
         <h2>数据与隐私</h2>
-        <small>
-          数据保存在本浏览器内，同一浏览器用户可以查看。请勿录入敏感信息，定期导出备份。样例与本机账本分开保存。
-        </small>
+        <small>账本数据保存在服务端。导出的文件包含个人财务信息，请妥善保管。</small>
         {!book.shared && (
           <button className="soft" onClick={() => open({ kind: 'import' })}>
             导入 CSV
@@ -137,23 +71,6 @@ export function Settings() {
             }
           >
             导出个人账本 JSON
-          </button>
-        )}
-        {confirm ? (
-          <div className="notice">
-            此操作无法撤销。{demo ? '恢复演示账户的初始数据。' : '将清空此浏览器的个人本和关联情侣本。'}
-            <div className="between">
-              <button className="link" onClick={() => setConfirm(false)}>
-                取消
-              </button>
-              <button className="danger" onClick={reset}>
-                确认清空
-              </button>
-            </div>
-          </div>
-        ) : (
-          <button className="danger" onClick={() => setConfirm(true)}>
-            {demo ? '重置演示数据' : '清空本机账本'}
           </button>
         )}
       </section>
@@ -192,36 +109,105 @@ export function Templates() {
   )
 }
 export function Inbox() {
-  const { book, open, report: r, money, space, go, update } = useApp()
+  const { book, open, report: r, money, space, go, index, act, refreshBooks } = useApp()
+  const [approvals, setApprovals] = useState<(api.Approval & { bookId: string; bookName?: string })[]>([])
+  const [notices, setNotices] = useState<api.Notice[]>([])
+  async function load() {
+    try {
+      const bs = await api.books.list({ limit: 100 })
+      const out: (api.Approval & { bookId: string; bookName?: string })[] = []
+      for (const b of bs.items || []) {
+        try {
+          const ap = await api.books.listApprovals(b.id, { status: 'pending', limit: 50 })
+          for (const x of ap.items || [])
+            if (x.status === 'pending') out.push({ ...x, bookId: b.id, bookName: b.name })
+        } catch {
+          // 某个账本的审批不可见时跳过
+        }
+      }
+      setApprovals(out)
+    } catch {
+      // 网络失败时保留已有审批
+    }
+    try {
+      const n = await api.sync.notices({ unread: true, limit: 20 })
+      setNotices(n.items || [])
+    } catch {
+      // 通知不可用时忽略
+    }
+  }
+  useEffect(() => {
+    load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [index.bookId])
+
+  const kindName: Record<string, string> = { pairing: '配对确认', grant: '授权申请', plan: '存钱计划' }
   const pending = book.entries.filter((e) => e.status && e.status !== '已作废')
-  const plans = book.goals.filter((g) => g.plan && g.state === '进行中' && g.plan.saved === reserve(book, g))
   const pendingGoals = book.goals.filter((g) => g.state === '待确认')
   return (
     <section className="card stack">
       <h2>消息中心</h2>
       <small>{book.name} · 待确认项目不计入收支</small>
+      {approvals.map((a) => (
+        <div key={a.id} className="notice stack">
+          <b>
+            {kindName[a.kind] || a.kind} · {a.bookName}
+          </b>
+          <p>{a.summary}</p>
+          <div className="flex gap-2">
+            <button
+              className="primary"
+              onClick={async () => {
+                const ok = await act(
+                  () => api.books.decideApproval(a.bookId, a.id, 'approve', a.version),
+                  '已同意',
+                )
+                if (ok) {
+                  await load()
+                  await refreshBooks()
+                }
+              }}
+            >
+              同意
+            </button>
+            <button
+              className="link"
+              onClick={async () => {
+                const ok = await act(
+                  () => api.books.decideApproval(a.bookId, a.id, 'reject', a.version, '暂不接受'),
+                  '已拒绝',
+                )
+                if (ok) await load()
+              }}
+            >
+              拒绝
+            </button>
+          </div>
+        </div>
+      ))}
       {pending.map((e) => (
         <button key={e.id} className="choice" onClick={() => open({ kind: 'detail', id: e.id })}>
           {e.status} · {e.title} {money(e.amount)}
           <CaretRight />
         </button>
       ))}
-      {book.proposal && !book.archived && (
-        <button
-          className="soft"
-          onClick={() =>
-            update((b) => {
-              b.budgets[b.proposal!.month] = b.proposal!.budget
-              delete b.proposal
-            }, '共同预算已生效')
-          }
-        >
-          模拟确认预算 {money(book.proposal.budget.total)}
-        </button>
-      )}
       {pendingGoals.map((g) => (
         <button key={g.id} className="link" onClick={() => open({ kind: 'goal', id: g.id })}>
           核对共同目标 · {g.name}
+        </button>
+      ))}
+      {notices.map((n) => (
+        <button
+          key={n.id}
+          className="choice"
+          onClick={async () => {
+            if (n.read) return
+            const ok = await act(() => api.sync.readNotice(n.id), undefined)
+            if (ok) await load()
+          }}
+        >
+          {n.title}
+          <span className="ml-auto">{n.read ? '' : '未读'}</span>
         </button>
       ))}
       {space.reminders &&
@@ -232,80 +218,133 @@ export function Inbox() {
             <span className="ml-auto">{money(b.left)}</span>
           </button>
         ))}
-      {space.reminders &&
-        plans.map((g) => {
-          const plan = g.plan!,
-            i = plan.dates.findIndex((d, i) => !plan.skipped.includes(d) && plan.amounts[i] > 0)
-          return i < 0 ? null : (
-            <div className="notice" key={g.id}>
-              {g.name} · {plan.dates[i]} 计划留 {money(plan.amounts[i])}
-              <div className="between">
-                <button className="link" onClick={() => open({ kind: 'reserve', id: g.id })}>
-                  记录已存
-                </button>
-                <button
-                  className="link"
-                  onClick={() =>
-                    update(
-                      (b) => b.goals.find((x) => x.id === g.id)!.plan!.skipped.push(plan.dates[i]),
-                      '本期已跳过',
-                      true,
-                    )
-                  }
-                >
-                  本期跳过
-                </button>
-              </div>
-            </div>
-          )
-        })}
-      {!pending.length &&
+      {!approvals.length &&
+        !notices.length &&
+        !pending.length &&
         !pendingGoals.length &&
-        !book.proposal &&
-        (!space.reminders || (!r.bills.length && !plans.length)) && <Empty title="暂时没有待办" />}
+        (!space.reminders || !r.bills.length) && <Empty title="暂时没有待办" />}
       <More onClick={() => go('settings')}>提醒设置</More>
     </section>
   )
 }
+
 export function PairEditor() {
-  const { update, go } = useApp()
+  const { go, act, refreshBooks } = useApp()
+  const [invite, setInvite] = useState<{ name: string; code?: string } | null>(null)
   return (
-    <Modal title="新建情侣本">
+    <Modal title={invite ? '邀请另一半' : '新建情侣本'}>
+      {invite ? (
+        <div className="stack">
+          <p>把下面的邀请码发给对方，让对方在「情侣账本」页选择「用邀请码加入」。</p>
+          <div className="notice">
+            <small>一次性邀请码</small>
+            <h2 className="mt-1" data-testid="invite-code">
+              {invite.code || '（服务端未返回邀请码）'}
+            </h2>
+          </div>
+          <small>对方接受后，需要你在消息中心确认配对，双方才会真正成为成员。</small>
+          <button
+            className="primary"
+            onClick={async () => {
+              await refreshBooks()
+              go('home', { scope: 'pair' })
+            }}
+          >
+            我已配对，刷新账本
+          </button>
+        </div>
+      ) : (
+        <Form
+          submit="创建并生成邀请码"
+          onSave={async (d) => {
+            const name = String(d.get('name')).trim()
+            if (!name) throw Error('请先填写名称')
+
+            // 远端：建共同本（服务端归为 pair）→ 生成一次性邀请码
+            let code: string | undefined
+            const ok = await act(async () => {
+              const created = await api.books.create({
+                name,
+                kind: 'pair',
+                currency: 'CNY',
+                timezone: 'Asia/Shanghai',
+              })
+              const bookId = (created as api.Book).id
+              const inv = await api.books.invitePartner(bookId)
+              code = inv.code
+              return undefined
+            }, '情侣本已创建')
+            if (ok) setInvite({ name, code })
+          }}
+        >
+          <Field title="账本名称">
+            <input name="name" required defaultValue="两只猫" maxLength={20} />
+          </Field>
+          <p className="notice">仅共享正式流水、分摊和共同目标，不共享个人账户和备注。</p>
+        </Form>
+      )}
+    </Modal>
+  )
+}
+
+/** 用一次性邀请码加入对方的共同本。 */
+export function JoinPair() {
+  const { act, close, go } = useApp()
+  const [inviteCode, setInviteCode] = useState('')
+  const [preview, setPreview] = useState<{ book_name: string; inviter_name: string } | null>(null)
+  return (
+    <Modal title="用邀请码加入">
       <Form
-        submit="建立本机双人样例"
-        onSave={(d) => {
-          const name = String(d.get('name')).trim()
-          if (!name) throw Error('请先填写名称')
-          if (
-            update((_, s) => {
-              if (s.pair) throw Error('已有情侣本')
-              s.pair = emptyBook(name, true)
-            })
-          )
-            go('home', { scope: 'pair' })
+        submit={preview ? '确认加入' : '核对邀请码'}
+        onSave={async (d) => {
+          const code = preview ? inviteCode : String(d.get('code')).trim()
+          if (!code) throw Error('请填写邀请码')
+          if (!preview) {
+            try {
+              const pv = await api.books.previewInvite({ code })
+              setInviteCode(code)
+              setPreview(pv)
+            } catch (e) {
+              throw Error(api.isApiError(e) ? e.message : '邀请码无效')
+            }
+            return
+          }
+          const ok = await act(() => api.books.acceptInvite({ code }), '已接受邀请，等待对方确认配对')
+          if (ok) {
+            close()
+            go('inbox')
+          }
         }}
       >
-        <Field title="账本名称">
-          <input name="name" required defaultValue="两只猫" maxLength={20} />
-        </Field>
-        <p className="notice">
-          本机用阿遥模拟另一位成员。仅共享正式流水、分摊和共同目标，不共享个人账户和备注。未接入在线邀请。
-        </p>
+        {preview ? (
+          <>
+            <Info label="账本">{preview.book_name}</Info>
+            <Info label="邀请人">{preview.inviter_name}</Info>
+            <small>接受后对方确认配对，才会共享正式流水、分摊与共同目标。</small>
+          </>
+        ) : (
+          <Field title="邀请码">
+            <input name="code" required autoComplete="off" placeholder="粘贴对方发来的一次性邀请码" />
+          </Field>
+        )}
       </Form>
     </Modal>
   )
 }
 export function Together() {
-  const { book, space, go, open, money, update, report, today } = useApp()
+  const { book, space, go, open, money, report, index, act, refreshBooks } = useApp()
   const [leaving, setLeaving] = useState(false)
   if (!space.pair)
     return (
-      <section className="card">
+      <section className="card stack">
         <Empty
           title="两个人的花费，分开记实付与应担"
           action="新建情侣本"
           onClick={() => open({ kind: 'createPair' })}
         />
+        <button className="soft" onClick={() => open({ kind: 'joinPair' })}>
+          用邀请码加入对方的情侣本
+        </button>
       </section>
     )
   if (!book.shared)
@@ -334,7 +373,7 @@ export function Together() {
         <Info label="我垫付 / 应担">
           {money(s.paid)} / {money(s.share)}
         </Info>
-        <Info label="阿遥垫付 / 应担">
+        <Info label="对方垫付 / 应担">
           {money(s.total - s.paid)} / {money(s.total - s.share)}
         </Info>
         <Info label="已收结算净额">{money(s.settled)}</Info>
@@ -342,17 +381,8 @@ export function Together() {
       {disputed && <p className="error">有争议项，处理后再结算。</p>}
       {!book.archived && (
         <>
-          <button
-            className="primary"
-            onClick={() =>
-              open({
-                kind: 'new',
-                draft: { title: '晚饭', category: '餐饮', amount: 12800, time: today + 'T18:30' },
-                review: true,
-              })
-            }
-          >
-            核对晚饭 · {money(12800, true)} 平摊
+          <button className="primary" onClick={() => open({ kind: 'new' })}>
+            记一笔共同支出
           </button>
           <button className="soft" disabled={!s.net || disputed} onClick={() => open({ kind: 'settle' })}>
             {pending ? '核对结算' : '发起结算'}
@@ -378,11 +408,10 @@ export function Together() {
               </button>
               <button
                 className="danger"
-                onClick={() =>
-                  update((b) => {
-                    b.archived = true
-                  }, '已归档')
-                }
+                onClick={async () => {
+                  const ok = await act(() => api.books.leave(index.bookId, index.bookVersion), '已退出并归档')
+                  if (ok) await refreshBooks()
+                }}
               >
                 确认退出
               </button>
@@ -397,44 +426,68 @@ export function Together() {
   )
 }
 export function Settle() {
-  const { book, money, update, close, today } = useApp()
+  const { book, money, close, index, act } = useApp()
   const net = together(book).net,
     pending = book.settlements.find((x) => x.state === '提议' || x.state === '已转')
+  // 远端结算的状态机：收款方发起 → 付款方标记已转 → 收款方确认到账。
+  // pending.amount < 0 表示我方是付款方。
+  const submitLabel = !pending
+    ? net > 0
+      ? '发起结算'
+      : '等待对方发起'
+    : pending.state === '提议'
+      ? pending.amount < 0
+        ? '我已转账'
+        : '等待对方转账'
+      : pending.amount > 0
+        ? '我已收到'
+        : '等待对方确认收到'
+  const waitingForPeer = !pending
+    ? net <= 0
+    : pending.state === '提议'
+      ? pending.amount > 0
+      : pending.amount < 0
   return (
     <Modal title="结算核对">
       <Form
-        onSave={(d) => {
+        onSave={async (d) => {
           const amount = pending ? Math.abs(pending.amount) : cents(String(d.get('amount')))
+          if (amount <= 0) throw Error('金额必须大于 0')
           if (amount > Math.abs(net)) throw Error('超出当前待结金额')
-          if (
-            update(
-              (b) => {
-                if (!pending)
-                  b.settlements.push({
-                    date: today,
-                    state: net > 0 ? '提议' : '已转',
-                    amount: net > 0 ? amount : -amount,
-                  })
-                else
-                  b.settlements.find((x) => x.state === pending.state)!.state =
-                    pending.state === '提议' ? '已转' : '已结清'
-              },
-              pending?.state === '已转' ? '已确认结算' : '已更新，请再次打开核对',
+
+          if (!pending) {
+            if (net <= 0) throw Error('结算由收款方发起，请等对方发起')
+            if (!index.partnerMemberId || !index.selfMemberId) throw Error('成员信息尚未同步，请刷新后再试')
+            const ok = await act(
+              () =>
+                api.shared.proposeSettlement(index.bookId, {
+                  amount_minor: amount,
+                  basis_seq: index.basisSeq ?? 0,
+                  from_member_id: index.partnerMemberId,
+                  to_member_id: index.selfMemberId,
+                }),
+              '已发起结算，等待对方转账',
             )
-          )
-            close()
+            if (ok) close()
+            return
+          }
+          const sid = pending.id!
+          const ver = pending.version ?? 1
+          if (pending.state === '提议') {
+            if (pending.amount > 0) throw Error('等待对方转账')
+            const ok = await act(
+              () => api.shared.markSent(index.bookId, sid, ver),
+              '已标记转出，等待对方确认到账',
+            )
+            if (ok) close()
+            return
+          }
+          if (pending.amount < 0) throw Error('等待对方确认到账')
+          const ok = await act(() => api.shared.confirm(index.bookId, sid, ver), '已确认到账')
+          if (ok) close()
         }}
-        submit={
-          !pending
-            ? net > 0
-              ? '发起结算'
-              : '我已转账'
-            : pending.state === '提议'
-              ? '模拟阿遥已转'
-              : net > 0
-                ? '我已收到'
-                : '模拟阿遥确认收到'
-        }
+        submit={submitLabel}
+        disabled={waitingForPeer}
       >
         <Info label={net > 0 ? '我应收' : '我应付'}>{money(Math.abs(net))}</Info>
         {pending ? (
@@ -444,18 +497,21 @@ export function Settle() {
             <input name="amount" defaultValue={raw(Math.abs(net))} inputMode="decimal" required />
           </Field>
         )}
-        <small>请在其他渠道完成转账。此处仅模拟确认，结算不计消费。</small>
+        <small>
+          {waitingForPeer
+            ? '正在等待对方操作，完成确认前不会改变净额。'
+            : '请在其他渠道完成转账。此处只确认结算状态，不计消费。'}
+        </small>
         {pending && (
           <button
             type="button"
             className="danger"
-            onClick={() => {
-              if (
-                update((b) => {
-                  b.settlements.find((x) => x.state === pending.state)!.state = '已失效'
-                }, '已取消')
+            onClick={async () => {
+              const ok = await act(
+                () => api.shared.reject(index.bookId, pending.id!, '发起方取消', pending.version ?? 1),
+                '已取消',
               )
-                close()
+              if (ok) close()
             }}
           >
             取消结算
