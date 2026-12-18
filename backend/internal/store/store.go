@@ -159,7 +159,7 @@ type IdempotencyScope struct {
 	RequestKey string
 }
 
-// LockIdempotency 在事务内锁定幂等键并返回既有记录。
+// LockIdempotency 在事务内锁定幂等键并返回既有记录。首次登记成功时返回 (nil, nil)。
 //
 // 契约：
 //   - 先鉴权，再比较请求方法、路径、查询、版本及规范化正文的摘要；
@@ -170,7 +170,7 @@ func (t *Tx) LockIdempotency(ctx context.Context, scope IdempotencyScope,
 	method, path, query, payloadHash string) (*IdempotencyRecord, *domain.AppError) {
 
 	// 先尝试插入占位行，冲突则读取既有记录
-	_, err := t.Exec(ctx,
+	result, err := t.Exec(ctx,
 		`INSERT INTO requests (id, actor_id, book_id, request_key, method, path, query,
 		                      payload_hash, status, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', ?)
@@ -179,6 +179,14 @@ func (t *Tx) LockIdempotency(ctx context.Context, scope IdempotencyScope,
 		method, path, query, payloadHash, Now())
 	if err != nil {
 		return nil, domain.NewError(domain.CodeTemporary, "幂等键登记失败，请稍后重试")
+	}
+
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return nil, domain.NewError(domain.CodeTemporary, "幂等键登记失败，请稍后重试")
+	}
+	if inserted == 1 {
+		return nil, nil
 	}
 
 	var rec IdempotencyRecord
