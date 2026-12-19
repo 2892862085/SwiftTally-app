@@ -30,3 +30,14 @@ Redis/
 
 # 本地工作记录
 .workbuddy/
+
+# 本地截图、交接材料和手工联调脚本
+/docs/
+/tools/
+/contracts/*.md
+/contracts/examples.json
+
+# 旧版部署目录
+/Web/
+/Server/
+/Resource/

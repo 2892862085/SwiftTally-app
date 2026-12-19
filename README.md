@@ -2,7 +2,7 @@
 
 一款可自行部署的中文记账应用。个人账本用于管理收入、支出、账户和预算，情侣账本用于共同记账、分摊与结算。网页适配手机和桌面浏览器，数据保存在自己的 PostgreSQL 数据库中。
 
-[下载 0.2.3-bata](https://github.com/2892862085/SwiftTally-app/releases/tag/0.2.3-bata) · [Docker Compose](docker-compose.yml) · [设置和 MCP](contracts/settings.md) · [API 文档](contracts/API.md)
+[下载 0.2.3-bata](https://github.com/2892862085/SwiftTally-app/releases/tag/0.2.3-bata) · [快速部署](#docker-compose-快速部署) · [每日邮件备份](#每日邮件备份) · [目录说明](#目录说明)
 
 ## 可以做什么
 
@@ -11,8 +11,6 @@
 - **共同账本**　两人通过邀请配对，记录共同消费并核对分摊。个人账户与共同账本分开。
 - **AI 和 MCP**　可选 DeepSeek、MiniMax 或兼容端点。为外部 Agent 设置密钥有效期、读写权限和可用工具。
 - **站点管理**　首个成功注册的用户成为管理员。支持用户管理、注册邮件验证、EasyCaptcha、Cloudflare Turnstile 和每日加密邮件备份。
-
-![桌面端账本预览](docs/desktop.png)
 
 ## Docker Compose 快速部署
 
@@ -106,10 +104,10 @@ docker compose -p swifttally-restore up -d --wait
 
 - 升级前先备份数据和 `.env`。使用目标版本的编排文件，更新 `ST_VERSION`，再运行 `docker compose pull` 和 `docker compose up -d --wait`。后端启动时按序应用未执行的迁移。手工导入的旧库若没有 `schema_migrations`，先核实已执行的脚本。
 - `docker compose logs --tail 100 backend` 查看日志。`docker compose down` 停止服务并保留数据卷。`db_data` 保存数据库，`storage_data` 保存附件。不要在保留数据时添加 `-v`。
-- 从源码启动时，先克隆仓库并在项目根目录准备 `.env`，然后执行以下命令。
+- 从源码启动时，在新目录中执行以下命令。已有部署请沿用原来的 `.env`。
 
 ```sh
-git clone --branch 0.2.3-bata https://github.com/2892862085/SwiftTally-app.git
+git clone --depth 1 https://github.com/2892862085/SwiftTally-app.git
 cd SwiftTally-app
 sh init-env.sh
 docker compose -f docker-compose.yml -f compose.build.yml up -d --build --wait
@@ -119,4 +117,43 @@ docker compose -f docker-compose.yml -f compose.build.yml up -d --build --wait
 
 执行 `npm test`、`npm run typecheck` 和 `go -C backend test ./...` 检查代码。为 Go 集成测试设置独立的 `ST_TEST_DB_DSN`。Playwright 会注册账号和写入流水，请只对隔离实例运行 `npm run test:e2e`。
 
-更多细节见 [设置与接入说明](contracts/settings.md)、[MCP 工具](contracts/mcp-tools.json) 和 [EasyCaptcha 授权说明](backend/internal/captcha/README.md)。
+## 目录说明
+
+使用已发布的镜像部署时，只需下载 [docker-compose.yml](docker-compose.yml) 和 [init-env.sh](init-env.sh)。下面列出从源码构建或修改功能时会用到的目录。
+
+| 目录 | 用途 |
+| --- | --- |
+| [`app/`](app/) | Next.js 页面入口、全局布局、站点图标和样式。`[[...path]]/` 将各个页面地址交给记账应用处理。 |
+| [`components/`](components/) | React 页面和交互组件，包括登录、记账、账户、报表、日历和设置。 |
+| [`lib/`](lib/) | 前端共用逻辑，包括 API 请求、数据转换、账务预览、存钱试算和 CSV 解析。 |
+| [`public/`](public/) | 浏览器可直接访问的静态文件，包括爪印图标和 CSV 导入模板。 |
+| [`backend/`](backend/) | Go 后端、依赖清单、服务启动脚本、网关配置和后端镜像构建文件。 |
+| [`contracts/`](contracts/) | [HTTP 接口定义](contracts/openapi.yaml) 和 [MCP 工具及权限定义](contracts/mcp-tools.json)。 |
+| [`tests/`](tests/) | 前端单元测试、浏览器端到端测试及其样例数据。Go 测试与对应的后端源码放在一起。 |
+| [`.github/workflows/`](.github/workflows/) | GitHub Actions 发布流程，负责构建前后端镜像并推送到 GHCR。 |
+
+### 后端目录
+
+| 目录 | 用途 |
+| --- | --- |
+| [`backend/cmd/`](backend/cmd/) | 可执行程序入口。`api/` 启动 HTTP 服务和邮件备份调度，`worker/` 执行后台任务，`migrate/` 升级数据库，`init-password/` 为旧账号初始化密码。 |
+| [`backend/internal/`](backend/internal/) | 后端内部实现，供上述程序共用。 |
+| [`backend/internal/httpapi/`](backend/internal/httpapi/) | 处理 HTTP 请求、登录验证、管理员设置、邮件备份和 MCP 请求。 |
+| [`backend/internal/service/`](backend/internal/service/) | 执行注册、账本授权、记账、还款等业务操作，管理数据库事务。 |
+| [`backend/internal/domain/`](backend/internal/domain/) | 金额、账单、贷款的计算规则和业务错误定义。 |
+| [`backend/internal/store/`](backend/internal/store/) | 数据库连接、事务、幂等请求和标识符生成。 |
+| [`backend/internal/storage/`](backend/internal/storage/) | 账本附件、导出文件的存取和限时下载链接。 |
+| [`backend/internal/cache/`](backend/internal/cache/) | Redis 短期缓存，供图形验证码和请求限流使用。 |
+| [`backend/internal/captcha/`](backend/internal/captcha/) | 图形验证码生成器、Java 桥接程序和 [EasyCaptcha 授权说明](backend/internal/captcha/README.md)。 |
+| [`backend/internal/mcp/`](backend/internal/mcp/) | MCP 协议版本、工具名称、参数和授权范围。 |
+| [`backend/migrations/`](backend/migrations/) | 按编号依次执行的 PostgreSQL 建表和升级脚本。 |
+
+### 根目录部署文件
+
+| 文件 | 用途 |
+| --- | --- |
+| [`docker-compose.yml`](docker-compose.yml) | 指定四个服务的镜像、端口、网络、数据卷和健康检查。 |
+| [`compose.build.yml`](compose.build.yml) | 与主编排文件一起使用，改为从本地源码构建前后端镜像。 |
+| [`Dockerfile`](Dockerfile) 与 [`backend/Dockerfile`](backend/Dockerfile) | 分别构建网页和后端镜像。 |
+| [`init-env.sh`](init-env.sh) 与 [`.env.example`](.env.example) | 新部署可用脚本生成密钥，或参照模板手动创建 `.env`。 |
+| [`VERSION`](VERSION) | 记录项目版本，发布镜像时用于核对 Git 标签。 |
