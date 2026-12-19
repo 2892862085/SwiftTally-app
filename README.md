@@ -2,7 +2,7 @@
 
 一款可自行部署的中文记账应用。个人账本用于管理收入、支出、账户和预算，情侣账本用于共同记账、分摊与结算。网页适配手机和桌面浏览器，数据保存在自己的 PostgreSQL 数据库中。
 
-[下载 0.2.3-bata](https://github.com/2892862085/SwiftTally-app/releases/tag/0.2.3-bata) · [快速部署](#docker-compose-快速部署) · [每日邮件备份](#每日邮件备份) · [目录说明](#目录说明)
+[下载 0.2.3-bata](https://github.com/xiaoxiaocai521/SwiftTally-app/releases/tag/0.2.3-bata) · [快速部署](#docker-compose-快速部署) · [每日邮件备份](#每日邮件备份) · [目录说明](#目录说明)
 
 ## 可以做什么
 
@@ -22,7 +22,7 @@
 
 ```sh
 mkdir swifttally && cd swifttally
-base=https://github.com/2892862085/SwiftTally-app/releases/download/0.2.3-bata
+base=https://raw.githubusercontent.com/xiaoxiaocai521/SwiftTally-app/main
 curl -fLO "$base/docker-compose.yml"
 curl -fLO "$base/init-env.sh"
 sh init-env.sh
@@ -43,12 +43,12 @@ docker compose ps
 
 | 服务 | 默认镜像 | 用途 |
 | --- | --- | --- |
-| backend | `ghcr.io/2892862085/swifttally-backend:0.2.3-bata` | Web 网关、API、任务与迁移 |
-| frontend | `ghcr.io/2892862085/swifttally-frontend:0.2.3-bata` | 页面和静态资源 |
+| backend | `ghcr.io/xiaoxiaocai521/swifttally-backend:0.2.3-bata` | Web 网关、API、任务与迁移 |
+| frontend | `ghcr.io/xiaoxiaocai521/swifttally-frontend:0.2.3-bata` | 页面和静态资源 |
 | db | `postgres:16-alpine` | 账号、账本与站点设置 |
 | redis | `redis:7-alpine` | 短期缓存和限流 |
 
-如无法访问镜像仓库，可从发行页下载 Linux amd64 离线镜像包及 `SHA256SUMS`。校验后在同一目录执行以下命令，镜像包包含上述四个服务。
+**离线部署**请从 [0.2.3-bata 发行页](https://github.com/xiaoxiaocai521/SwiftTally-app/releases/tag/0.2.3-bata) 一起下载 Linux amd64 离线镜像包、`docker-compose.yml` 和 `SHA256SUMS`。离线包使用仓库改名前的镜像名称，需配套使用该发行页的编排文件。校验后在同一目录执行以下命令。
 
 ```sh
 docker load -i swifttally-0.2.3-bata-linux-amd64.tar.gz
@@ -107,7 +107,7 @@ docker compose -p swifttally-restore up -d --wait
 - 从源码启动时，在新目录中执行以下命令。已有部署请沿用原来的 `.env`。
 
 ```sh
-git clone --depth 1 https://github.com/2892862085/SwiftTally-app.git
+git clone --depth 1 https://github.com/xiaoxiaocai521/SwiftTally-app.git
 cd SwiftTally-app
 sh init-env.sh
 docker compose -f docker-compose.yml -f compose.build.yml up -d --build --wait

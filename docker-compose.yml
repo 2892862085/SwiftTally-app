@@ -43,7 +43,7 @@ services:
 
   # 后端：nginx 网关 + Go API + Go worker + 迁移，同容器内走回环
   backend:
-    image: ghcr.io/2892862085/swifttally-backend:${ST_VERSION:-0.2.3-bata}
+    image: ghcr.io/xiaoxiaocai521/swifttally-backend:${ST_VERSION:-0.2.3-bata}
     restart: unless-stopped
     environment:
       ST_DB_DSN: ${ST_DB_DSN:-postgres://${POSTGRES_USER:-swifttally}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-swifttally}?sslmode=disable}
@@ -83,7 +83,7 @@ services:
     networks: [app]
 
   frontend:
-    image: ghcr.io/2892862085/swifttally-frontend:${ST_VERSION:-0.2.3-bata}
+    image: ghcr.io/xiaoxiaocai521/swifttally-frontend:${ST_VERSION:-0.2.3-bata}
     restart: unless-stopped
     environment:
       TZ: Asia/Shanghai
