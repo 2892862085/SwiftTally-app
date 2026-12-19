@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from 'next'
 import './globals.css'
 import './responsive.css'
 import './controls.css'
+import './settings.css'
 
 export const metadata: Metadata = {
   title: '爪爪记账 · SwiftTally',

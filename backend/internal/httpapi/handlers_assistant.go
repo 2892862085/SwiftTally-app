@@ -142,12 +142,22 @@ func (s *Server) assistantReply(r *http.Request, c service.Context,
 		if appErr != nil {
 			return "", nil, appErr
 		}
+		if answer, e := s.modelReply(r, c, userID, text, reply); e != nil {
+			return "", nil, e
+		} else if answer != "" {
+			return answer, nil, nil
+		}
 		return reply, nil, nil
 	}
 
 	// 多笔请求：产出草稿，不入账
 	items := parseAmountMentions(text)
 	if len(items) == 0 {
+		if answer, e := s.modelReply(r, c, userID, text, ""); e != nil {
+			return "", nil, e
+		} else if answer != "" {
+			return answer, nil, nil
+		}
 		return "我没有识别出可起草的金额。请说明金额与收支方向，例如「午饭 35 元」。",
 			nil, nil
 	}
@@ -444,7 +454,7 @@ func (s *Server) loadDraftView(r *http.Request, c service.Context,
 	err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
 		`SELECT id, origin, state, input, warnings, missing, version, expires_at,
 		        posted_entry_id, approval_id
-		   FROM drafts WHERE book_id = ? AND id = ?`), c.BookID, draftID).
+		   FROM drafts WHERE book_id = ? AND id = ? AND owner_id = ?`), c.BookID, draftID, userID).
 		Scan(&id, &origin, &state, &input, &warnings, &missing, &version, &expires,
 			&entryID, &approvalID)
 	if err != nil {
@@ -827,7 +837,7 @@ func (s *Server) confirmDraft(w http.ResponseWriter, r *http.Request) {
 		err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
 			`SELECT c.state, g.scopes FROM connections c
 			   JOIN grants g ON g.connection_id = c.id AND g.book_id = ?
-			  WHERE c.id = ? AND c.user_id = ?`), c.BookID, clientID.String, sess.UserID).
+			  WHERE c.id = ? AND c.user_id = ? AND g.state='active' AND (c.expires_at IS NULL OR c.expires_at>now()) AND (g.expires_at IS NULL OR g.expires_at>now())`), c.BookID, clientID.String, sess.UserID).
 			Scan(&connState, &scopes)
 		if err != nil {
 			writeError(w, r, domain.NewError(domain.CodeConsentRevoked, "授权连接不存在"))
@@ -860,6 +870,7 @@ func (s *Server) confirmDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	entryIn.FromMCP = origin == "mcp"
 	// 重复疑似：同金额同时间同商户
 	if dup := s.suspectDuplicate(r, c, entryIn); dup != "" {
 		writeError(w, r, domain.NewError(domain.CodeDuplicateSuspected,
@@ -871,7 +882,7 @@ func (s *Server) confirmDraft(w http.ResponseWriter, r *http.Request) {
 	scope := store.IdempotencyScope{
 		ActorID:    sess.UserID,
 		BookID:     c.BookID,
-		RequestKey: r.Header.Get("Idempotency-Key") + "-draft" + draftID,
+		RequestKey: "confirm-draft-" + draftID,
 	}
 	digest := payloadDigest(r.Method, r.URL.Path, queryString(r)+"#draft"+draftID, []byte(input))
 	receipt, appErr := s.Ledger.PostEntry(r.Context(), c, entryIn, scope,
@@ -1097,7 +1108,7 @@ func (s *Server) setGrants(w http.ResponseWriter, r *http.Request) {
 	var version int64
 	var connState, oauthScopes string
 	if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT version, state, oauth_scopes FROM connections WHERE id = ? AND user_id = ?`),
+		`SELECT version, state, oauth_scopes FROM connections WHERE id = ? AND user_id = ? AND allowed_tools IS NULL`),
 		connID, sess.UserID).Scan(&version, &connState, &oauthScopes); err != nil {
 		writeError(w, r, domain.ErrNotVisible("连接不存在"))
 		return

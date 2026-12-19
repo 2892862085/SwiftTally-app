@@ -130,6 +130,7 @@ export type RemoteIndex = {
   accountId: Record<string, string>
   accountVersion: Record<string, number>
   categoryId: Record<string, string>
+  categories: api.Category[]
   categoryVersion: Record<string, number>
   entryVersion: Record<string, number>
   goalVersion: Record<string, number>
@@ -160,6 +161,7 @@ const emptyIndex = (bookId: string): RemoteIndex => ({
   accountId: {},
   accountVersion: {},
   categoryId: {},
+  categories: [],
   categoryVersion: {},
   entryVersion: {},
   goalVersion: {},
@@ -258,8 +260,9 @@ export async function loadBook(
   const cats = await fetchAll((cursor) =>
     api.categories.list(bookId, { limit: 100, cursor, include_archived: true }),
   )
+  idx.categories = cats
   for (const c of cats) {
-    idx.categoryId[c.name] = c.id
+    if (!c.archived && (c.kind === 'expense' || !idx.categoryId[c.name])) idx.categoryId[c.name] = c.id
     idx.categoryVersion[c.name] = c.version
     names.category[c.id] = c.name
   }
@@ -540,7 +543,7 @@ export async function postItem(
     if (item.origin) body.origin_id = item.origin
   } else {
     body.account_id = idx.accountId[item.account]
-    const categoryId = idx.categoryId[item.category]
+    const categoryId = categoryFor(idx, item)
     if (categoryId) body.category_id = categoryId
     else if (item.category) body.new_category = { name: item.category }
     if (item.claim) body.claim_minor = item.claim
@@ -585,7 +588,11 @@ export async function reviseItem(
       merchant: item.title || undefined,
       note: item.note,
       account_id: item.account ? idx.accountId[item.account] : undefined,
-      category_id: item.category ? idx.categoryId[item.category] : undefined,
+      category_id: categoryFor(idx, item),
+      new_category:
+        item.category && (item.kind === '收入' || item.kind === '支出') && !categoryFor(idx, item)
+          ? { name: item.category }
+          : undefined,
       tags: item.tags
         ? item.tags
             .split(',')
@@ -628,3 +635,10 @@ function normalize(res: api.PostResult): PostOutcome {
 export { api }
 export type { RemoteIndex as Index }
 export type { Scope, Space }
+
+function categoryFor(idx: RemoteIndex, item: Item) {
+  return idx.categories.find(
+    (c) =>
+      !c.archived && c.kind === (item.kind === '收入' ? 'income' : 'expense') && c.name === item.category,
+  )?.id
+}

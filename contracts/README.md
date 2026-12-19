@@ -1,6 +1,6 @@
 # SwiftTally · Go 后端开发交接
 
-**设计版本 1.0.0　·　待实施**　这个目录提供接口契约、业务约束与样例，适用于 Vue 3 前端、Go API 和独立 Go Worker。未附运行中的后端、密钥或真实账目。
+基础设计版本 1.0.0。现有 Next.js 与 Go 实现请先阅读[设置与接入](settings.md)，其中记录了新版注册、用户管理、分类、AI 与 MCP 授权的变化。
 
 ## 给后端开发 AI 的任务
 
@@ -10,7 +10,7 @@
 
 1. [API.md](API.md) 按业务查操作与调用顺序，末尾查字段。可以只检索对应模块，避免将整个大文件反复加载。
 2. [openapi.yaml](openapi.yaml) 是 HTTP 方法、路径、字段类型、安全方案和状态码的基准。按 operationId 建立 Go 处理器与测试映射。所有请求与响应类型在同一文件，无远程引用。
-3. [mcp-tools.json](mcp-tools.json) 是外部 MCP 工具清单和 Schema。tools 对应工具定义，scopes 只供服务端授权映射。OAuth 授权服务对接成熟组件，应按 MCP 规范提供发现流程。
+3. [mcp-tools.json](mcp-tools.json) 是外部 MCP 工具清单和 Schema。tools 对应工具定义，scopes 只供服务端授权映射。当前使用站内签发的 Bearer 密钥。
 4. [examples.json](examples.json) 提供 20 个独立 HTTP 交互和一组 MCP 报文。参数中的路径占位符先替换，其余按 query 编码。示例有预置状态，不能当作依次调用即可建库的脚本。
 5. [acceptance.md](acceptance.md) 把 36 条场景对应到具体操作，主要测试见下。交接包中的 SwiftTally 目录收录详细业务规则与模拟 CSV，优先读第 02、03、06、10、12–15 篇。
 

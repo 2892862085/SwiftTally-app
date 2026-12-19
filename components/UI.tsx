@@ -29,6 +29,7 @@ import {
   CalendarBlank,
 } from '@phosphor-icons/react'
 import { cost, dayLabel, fmt, incoming, sum, income, transfer, type Entry } from '@/lib/ledger'
+import { CategoryIcon } from './CategoryIcon'
 import { PanelError, useApp } from './context'
 
 export function Mark({ name }: { name: string }) {
@@ -233,7 +234,10 @@ export function Segment({
   )
 }
 export function EntryRow({ e }: { e: Entry }) {
-  const { book, open, hidden } = useApp()
+  const { book, open, hidden, index } = useApp()
+  const category = index.categories.find(
+    (c) => c.name === e.category && c.kind === (e.kind === '收入' ? 'income' : 'expense'),
+  )
   const isIn = incoming(e.kind),
     neutral = transfer(e.kind)
   const press = useRef<ReturnType<typeof setTimeout> | undefined>(undefined),
@@ -286,7 +290,11 @@ export function EntryRow({ e }: { e: Entry }) {
       onPointerCancel={() => clearTimeout(press.current)}
       onPointerLeave={() => clearTimeout(press.current)}
     >
-      <Mark name={e.title.includes('咖啡') ? '咖啡' : e.kind === '支出' ? e.category : e.kind} />
+      {category && ['支出', '收入'].includes(e.kind) ? (
+        <CategoryIcon value={category.icon} />
+      ) : (
+        <Mark name={e.kind} />
+      )}
       <span className="entrytext">
         <span className="min-w-0">
           <strong className="block truncate">

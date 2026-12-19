@@ -1,7 +1,7 @@
 // Package mcp 实现外部 MCP（Model Context Protocol）接入。
 //
-// 契约：端点 /mcp，协议版本 2025-11-25，9 个工具各有 scope 门禁。
-// 工具只能读或起草，不能直接入账；起草只建 15 分钟草稿。
+// 契约：端点 /mcp，协议版本 2025-11-25，10 个工具逐项授权。
+// 起草只建 15 分钟草稿。仅显式开启的个人本 entry_record 可直接入账。
 package mcp
 
 // ProtocolVersion 是契约指定的协议版本。
@@ -9,15 +9,16 @@ const ProtocolVersion = "2025-11-25"
 
 // ToolScope 是每个工具所需的授权范围。
 var ToolScope = map[string]string{
+	"entry_record":     "entries:write",
 	"books_list":       "books:read",
-	"entry_options":    "drafts:write",
+	"entry_options":    "options:read",
 	"entries_search":   "entries:read",
 	"spending_summary": "reports:read",
 	"budget_status":    "reports:read",
 	"goals_list":       "goals:read",
 	"savings_simulate": "plans:simulate",
 	"entry_prepare":    "drafts:write",
-	"draft_status":     "drafts:write",
+	"draft_status":     "drafts:read",
 }
 
 // Tool 是工具的元数据。
@@ -33,6 +34,11 @@ type Tool struct {
 // Tools 返回全部工具定义。
 func Tools() []Tool {
 	return []Tool{
+		{Name: "entry_record", Title: "直接记账", Description: "仅在用户明确要求时，将一笔个人本收入或支出直接入账。金额单位为分，重试用同一 request_id。", InputSchema: objectSchema(map[string]any{
+			"book_id": idSchema(), "request_id": map[string]any{"type": "string", "minLength": 8, "maxLength": 96}, "kind": map[string]any{"type": "string", "enum": []string{"income", "expense"}},
+			"currency": map[string]any{"type": "string", "const": "CNY"}, "amount_minor": amountSchema(1), "occurred_at": map[string]any{"type": "string", "format": "date-time"}, "account_id": idSchema(), "category_id": idSchema(), "merchant": aliasSchema(),
+		}, []string{"book_id", "request_id", "kind", "currency", "amount_minor", "occurred_at", "account_id", "category_id"}), OutputSchema: objectSchema(map[string]any{"entry_id": idSchema(), "status": map[string]any{"type": "string"}}, []string{"entry_id", "status"}), Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true}},
+
 		{
 			Name:        "books_list",
 			Title:       "查看获授权账本",
@@ -76,7 +82,7 @@ func Tools() []Tool {
 			OutputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"categories": aliasListSchema(),
+					"categories": categoryListSchema(),
 					"accounts":   aliasListSchema(),
 					"members":    aliasListSchema(),
 				},
@@ -127,7 +133,7 @@ func Tools() []Tool {
 		{
 			Name:        "spending_summary",
 			Title:       "分析消费和月均",
-			Description: "返回汇总与报告引用。月均按结束日前完整自然月计算，不返回债务明细。",
+			Description: "返回收支汇总和分组净消费。月均按结束日前完整自然月计算，不返回债务明细。",
 			InputSchema: objectSchema(map[string]any{
 				"book_id":  idSchema(),
 				"from":     map[string]any{"type": "string", "format": "date"},
@@ -309,18 +315,20 @@ func Tools() []Tool {
 				"type": "object",
 				"properties": map[string]any{
 					"draft_id":         idSchema(),
-					"status":           map[string]any{"type": "string", "enum": []string{"pending_review"}},
+					"status":           map[string]any{"type": "string", "enum": []string{"pending_review", "needs_input"}},
+					"missing":          stringListSchema(),
 					"self_share_minor": amountSchema(0),
 					"receivable_minor": amountSchema(0),
 					"review_path": map[string]any{
 						"type": "string", "minLength": 1, "maxLength": 255,
-						"pattern": `^/b/[A-Za-z0-9_-]+/review/[A-Za-z0-9_-]+$`,
+						"pattern": `^/b/(personal|pair)/assistant$`,
 					},
 					"expires_at": map[string]any{"type": "string", "format": "date-time"},
 					"warnings":   stringListSchema(),
 				},
 				"additionalProperties": false,
-				"required":             []string{"draft_id", "status", "review_path", "expires_at"},
+				"required":             []string{"status"},
+				"oneOf":                []any{map[string]any{"properties": map[string]any{"status": map[string]any{"const": "pending_review"}}, "required": []string{"draft_id", "review_path", "expires_at"}}, map[string]any{"properties": map[string]any{"status": map[string]any{"const": "needs_input"}}, "required": []string{"missing"}}},
 			},
 			Annotations: map[string]any{"readOnlyHint": false},
 		},
@@ -396,4 +404,12 @@ func stringListSchema() map[string]any {
 		},
 		"maxItems": 500,
 	}
+}
+
+func categoryListSchema() map[string]any {
+	list := aliasListSchema()
+	item := list["items"].(map[string]any)
+	item["properties"].(map[string]any)["kind"] = map[string]any{"type": "string", "enum": []string{"expense", "income"}}
+	item["required"] = []string{"id", "alias", "kind"}
+	return list
 }

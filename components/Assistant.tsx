@@ -3,7 +3,7 @@ import { PaperPlaneRight } from '@phosphor-icons/react'
 import * as api from '@/lib/api'
 import { Cat } from './Art'
 import { useApp } from './context'
-import { Empty } from './UI'
+import { fromApiTime } from '@/lib/remote'
 const KIND_LABEL: Record<string, string> = {
   expense: '支出',
   income: '收入',
@@ -24,12 +24,12 @@ const MISSING_LABEL: Record<string, string> = {
 const canFillHere = (m: string) => m === 'category_id' || m === 'account_id'
 
 export function Assistant() {
-  const { book, space, open, index, money, hidden, act, filters } = useApp()
+  const { book, space, index, money, hidden, act, filters } = useApp()
   const bookId = index.bookId
   const [q, setQ] = useState(filters.question || '')
   const [lines, setLines] = useState<{ who: 'me' | 'cat'; text: string }[]>([])
   const [drafts, setDrafts] = useState<api.AssistantDraft[]>([])
-  const [cats, setCats] = useState<{ id: string; name: string; kind?: string }[]>([])
+  const cats = index.categories.filter((c) => !c.archived)
   const [fill, setFill] = useState<Record<string, { category_id?: string; account_id?: string }>>({})
   const [busy, setBusy] = useState(false)
 
@@ -37,8 +37,6 @@ export function Assistant() {
     try {
       const p = await api.drafts.list(bookId, { limit: 50 })
       setDrafts((p.items || []).filter(api.draftOpen))
-      const cs = await api.categories.list(bookId, { limit: 100 })
-      setCats((cs.items || []).map((c) => ({ id: c.id, name: c.name, kind: c.kind })))
     } catch {
       // 草稿列表不可用时保留已有内容
     }
@@ -89,7 +87,7 @@ export function Assistant() {
         ])
         return
       }
-      if (!data.category_id) data.category_id = f.category_id || cats.find((c) => c.kind === 'expense')?.id
+      if (!data.category_id) data.category_id = f.category_id || cats.find((c) => c.kind === data.kind)?.id
       if (!data.account_id) data.account_id = f.account_id || index.accountId[book.accounts[0]?.name || '']
       if (!data.category_id || !data.account_id) {
         setLines((prev) => [...prev, { who: 'cat', text: '请先选好分类和账户，我再帮你入账。' }])
@@ -114,19 +112,23 @@ export function Assistant() {
     if (ok) await refresh()
   }
 
-  if (!space.assistant)
-    return <Empty title="栗子助手已关闭" action="使用常用模板" onClick={() => open({ kind: 'templates' })} />
   const kindOf = (d: api.AssistantDraft) => String(d.data?.kind || 'expense')
   return (
     <section className="card stack">
       <div className="flex items-center gap-3">
         <Cat className="w-13" />
         <div>
-          <h2>问栗子</h2>
-          <small>{book.name} · 服务端规则解析 · 仅自己可见 · 确认前不入账</small>
+          <h2>{space.assistant ? '问栗子' : '记账草稿'}</h2>
+          <small>{book.name} · 仅自己可见 · 确认前不入账</small>
         </div>
       </div>
-      {!lines.length && (
+      <button className="link ml-auto" onClick={refresh}>
+        刷新草稿
+      </button>
+      {!space.assistant && !drafts.length && (
+        <small>暂时没有待确认的草稿。Agent 提交后，可在这里刷新查看。</small>
+      )}
+      {space.assistant && !lines.length && (
         <>
           <p>说一句就能起草账单，比如「午饭花了32元」。也可以问本月预算。</p>
           {['午饭花了32元', '本月支出多少'].map((t) => (
@@ -151,6 +153,24 @@ export function Assistant() {
         const kind = kindOf(d)
         const usable = cats.filter((c) => (kind === 'income' ? c.kind !== 'expense' : c.kind !== 'income'))
         const f = fill[d.id] || {}
+        const cat =
+          cats.find((c) => c.id === d.data?.category_id)?.name ||
+          (d.data?.new_category as { name?: string } | undefined)?.name
+        const account = book.accounts.find(
+          (a) => index.accountId[a.name] && index.accountId[a.name] === d.data?.account_id,
+        )?.name
+        const splits = d.data?.splits as
+          { member_id: string; share_minor: number; paid_minor: number }[] | undefined
+        const me = splits?.find((m) => m.member_id === index.selfMemberId || m.member_id === index.selfId)
+        const details = [
+          d.origin === 'mcp' && 'MCP',
+          cat,
+          account,
+          me && (me.paid_minor ? '我付款' : '对方付款'),
+          me && '我承担 ' + money(api.minor(me.share_minor)),
+        ]
+          .filter(Boolean)
+          .join(' · ')
         return (
           <div
             key={d.id}
@@ -164,11 +184,10 @@ export function Assistant() {
                   {KIND_LABEL[kind] || kind} · {money(amount)}
                 </b>
                 <small className="block">
-                  {String(d.data?.occurred_at || '')
-                    .slice(0, 16)
-                    .replace('T', ' ')}
+                  {d.data?.occurred_at ? fromApiTime(String(d.data.occurred_at)).slice(0, 16) : ''}
                   {d.data?.merchant || d.data?.note ? ' · ' + String(d.data?.merchant || d.data?.note) : ''}
                 </small>
+                {details && <small className="block">{details}</small>}
                 {missing.length > 0 && (
                   <small className="block">缺：{missing.map((m) => MISSING_LABEL[m] || m).join('、')}</small>
                 )}
@@ -217,23 +236,25 @@ export function Assistant() {
           </div>
         )
       })}
-      <form
-        className="flex gap-2"
-        onSubmit={(e) => {
-          e.preventDefault()
-          ask(q)
-        }}
-      >
-        <input
-          placeholder="问栗子，或说一句记账..."
-          aria-label="对话输入"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-        />
-        <button className="primary" aria-label="发送" disabled={busy}>
-          <PaperPlaneRight size={19} />
-        </button>
-      </form>
+      {space.assistant && (
+        <form
+          className="flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault()
+            ask(q)
+          }}
+        >
+          <input
+            placeholder="问栗子，或说一句记账..."
+            aria-label="对话输入"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+          <button className="primary" aria-label="发送" disabled={busy}>
+            <PaperPlaneRight size={19} />
+          </button>
+        </form>
+      )}
     </section>
   )
 }

@@ -20,6 +20,43 @@
 * {
   box-sizing: border-box;
 }
+/* Keep the scrollbar operable on narrow screens and preserve OS high contrast. */
+@media (forced-colors: none) {
+  @supports selector(::-webkit-scrollbar) {
+    ::-webkit-scrollbar {
+      width: 9px;
+      height: 9px;
+    }
+    ::-webkit-scrollbar-track,
+    ::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-button {
+      display: none;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #a9cbbd;
+      border: 2px solid transparent;
+      background-clip: padding-box;
+      border-radius: 999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background-color: #6eab95;
+    }
+    ::-webkit-scrollbar-thumb:active {
+      background-color: var(--brand);
+    }
+    :is(dialog, .sidebar)::-webkit-scrollbar-track {
+      margin-block: 18px;
+    }
+  }
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: #9ec4b5 transparent;
+    }
+  }
+}
 body {
   margin: 0;
   background: var(--cream);

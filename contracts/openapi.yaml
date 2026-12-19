@@ -40,7 +40,7 @@ paths:
       - 登录与偏好
       operationId: register
       summary: 注册并登录
-      description: 【公开】在同一事务创建用户、个人账本、钱包、默认分类和会话。邮箱不区分大小写。
+      description: 【公开】在同一事务创建用户、个人账本、日常钱包、支付宝、微信支付、默认分类和会话。邮箱不区分大小写。
       security: []
       x-permission: 公开
       x-milestone: A
@@ -354,7 +354,7 @@ paths:
       - 账本与成员
       operationId: createBook
       summary: 新建账本
-      description: 【本人】个人本立即生效，情侣本进入待邀请，锁定币种与时区。
+      description: 【本人】个人本立即生效并创建日常钱包、支付宝和微信支付。情侣本进入待邀请，不创建个人账户。锁定币种与时区。
       security:
       - WebSession: []
       x-permission: 本人

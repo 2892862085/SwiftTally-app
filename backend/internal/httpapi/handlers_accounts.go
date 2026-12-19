@@ -43,7 +43,7 @@ func (s *Server) listCategories(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	query := `SELECT id, kind, name, COALESCE(parent_id,''), icon, pinned,
 	                 (archived_at IS NOT NULL), version
-	            FROM categories WHERE book_id = ?`
+	            FROM category_catalog WHERE book_id = ?`
 	args := []any{c.BookID}
 	if v := q.Get("direction"); v != "" {
 		if v != "income" && v != "expense" {
@@ -67,8 +67,17 @@ func (s *Server) listCategories(w http.ResponseWriter, r *http.Request) {
 	if q.Get("include_archived") != "true" {
 		query += ` AND archived_at IS NULL`
 	}
+	if cursor := q.Get("cursor"); cursor != "" {
+		last, e := decodeCursor(cursor, c.BookID, "categories")
+		if e != nil {
+			writeError(w, r, e)
+			return
+		}
+		query += " AND (pinned,COALESCE(last_used_at,created_at),id)<(SELECT pinned,COALESCE(last_used_at,created_at),id FROM categories WHERE id=? AND book_id=?)"
+		args = append(args, last, c.BookID)
+	}
 	// 按置顶与最近使用排序
-	query += ` ORDER BY pinned DESC, COALESCE(last_used_at, created_at) DESC, id LIMIT ?`
+	query += ` ORDER BY pinned DESC, COALESCE(last_used_at, created_at) DESC, id DESC LIMIT ?`
 	args = append(args, limit+1)
 
 	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(query), args...)
@@ -118,6 +127,17 @@ func (s *Server) createCategory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, appErr)
 		return
 	}
+	if e := validateIcon(in.Icon); e != nil {
+		writeError(w, r, e)
+		return
+	}
+	if !validName(strings.TrimSpace(in.Name)) {
+		writeError(w, r, invalid("分类名称限 1 至 24 个字符"))
+		return
+	}
+	if in.Icon == "" {
+		in.Icon = "builtin:paw"
+	}
 	if in.Kind != "income" && in.Kind != "expense" {
 		writeError(w, r, domain.ErrValidation("kind 须为 income 或 expense").
 			WithField("/kind", "ENUM", "kind 取值不合法"))
@@ -138,10 +158,10 @@ func (s *Server) createCategory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, appErr)
 		return
 	}
-	if created && (in.Icon != "" || in.Pinned) {
+	{
 		if _, err := tx.Exec(r.Context(),
-			`UPDATE categories SET icon = ?, pinned = ? WHERE book_id = ? AND id = ?`,
-			in.Icon, in.Pinned, c.BookID, catID); err != nil {
+			`UPDATE categories SET automatic=false,icon=CASE WHEN automatic OR ? THEN ? ELSE icon END, pinned = CASE WHEN ? THEN ? ELSE pinned END WHERE book_id = ? AND id = ?`,
+			created, in.Icon, created, in.Pinned, c.BookID, catID); err != nil {
 			writeError(w, r, domain.NewError(domain.CodeTemporary, "更新分类失败"))
 			return
 		}
@@ -193,15 +213,25 @@ func (s *Server) editCategory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Name     *string `json:"name,omitempty"`
-		ParentID *string `json:"parent_id,omitempty"`
-		Icon     *string `json:"icon,omitempty"`
-		SortOrder *int   `json:"sort_order,omitempty"`
-		Pinned   *bool   `json:"pinned,omitempty"`
-		Archived *bool   `json:"archived,omitempty"`
+		Name      *string `json:"name,omitempty"`
+		ParentID  *string `json:"parent_id,omitempty"`
+		Icon      *string `json:"icon,omitempty"`
+		SortOrder *int    `json:"sort_order,omitempty"`
+		Pinned    *bool   `json:"pinned,omitempty"`
+		Archived  *bool   `json:"archived,omitempty"`
 	}
 	if _, appErr := readBodyInto(r, &in); appErr != nil {
 		writeError(w, r, appErr)
+		return
+	}
+	if in.Icon != nil {
+		if e := validateIcon(*in.Icon); e != nil {
+			writeError(w, r, e)
+			return
+		}
+	}
+	if in.Name != nil && !validName(strings.TrimSpace(*in.Name)) {
+		writeError(w, r, invalid("分类名称限 1 至 24 个字符"))
 		return
 	}
 	// 至少修改一项
@@ -326,7 +356,7 @@ func (s *Server) editCategory(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if _, err := tx.Exec(r.Context(),
-		`UPDATE categories SET version = version + 1 WHERE book_id = ? AND id = ?`,
+		`UPDATE categories SET automatic=false,version = version + 1 WHERE book_id = ? AND id = ?`,
 		c.BookID, catID); err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "更新版本失败"))
 		return
@@ -468,13 +498,13 @@ func (s *Server) previewCategoryMerge(w http.ResponseWriter, r *http.Request) {
 		c.BookID, catID).Scan(&budgetCount)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"source_id":      catID,
-		"target_id":      in.TargetID,
-		"entries":        entryCount,
-		"templates":      templateCount,
-		"budget_lines":   budgetCount,
-		"preview_token":  store.NewID("mpv"),
-		"has_conflicts":  budgetCount > 0,
+		"source_id":     catID,
+		"target_id":     in.TargetID,
+		"entries":       entryCount,
+		"templates":     templateCount,
+		"budget_lines":  budgetCount,
+		"preview_token": store.NewID("mpv"),
+		"has_conflicts": budgetCount > 0,
 	})
 }
 
@@ -561,23 +591,23 @@ func (s *Server) mergeCategory(w http.ResponseWriter, r *http.Request) {
 // AccountView 是契约的 Account 结构。
 // 未核对的余额与未知可用值省略。普通余额有符号，未还本金用正值表示。
 type AccountView struct {
-	ID                 string `json:"id"`
-	Name               string `json:"name"`
-	Class              string `json:"class"`
-	Subtype            string `json:"subtype"`
-	BaselineAt         string `json:"baseline_at,omitempty"`
-	BaselineMinor      *int64 `json:"baseline_minor,omitempty"`
-	LimitMinor         *int64 `json:"limit_minor,omitempty"`
-	OutstandingMinor   *int64 `json:"outstanding_minor,omitempty"`
-	FrozenMinor        *int64 `json:"frozen_minor,omitempty"`
-	Revolving          *bool  `json:"revolving,omitempty"`
-	RestoreRule        string `json:"restore_rule,omitempty"`
-	IncludeInForecast  bool   `json:"include_in_forecast"`
-	BalanceMinor       *int64 `json:"balance_minor,omitempty"`
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Class               string `json:"class"`
+	Subtype             string `json:"subtype"`
+	BaselineAt          string `json:"baseline_at,omitempty"`
+	BaselineMinor       *int64 `json:"baseline_minor,omitempty"`
+	LimitMinor          *int64 `json:"limit_minor,omitempty"`
+	OutstandingMinor    *int64 `json:"outstanding_minor,omitempty"`
+	FrozenMinor         *int64 `json:"frozen_minor,omitempty"`
+	Revolving           *bool  `json:"revolving,omitempty"`
+	RestoreRule         string `json:"restore_rule,omitempty"`
+	IncludeInForecast   bool   `json:"include_in_forecast"`
+	BalanceMinor        *int64 `json:"balance_minor,omitempty"`
 	AvailableLimitMinor *int64 `json:"available_limit_minor,omitempty"`
-	FreeMinor          *int64 `json:"free_minor,omitempty"`
-	Archived           bool   `json:"archived"`
-	Version            int64  `json:"version"`
+	FreeMinor           *int64 `json:"free_minor,omitempty"`
+	Archived            bool   `json:"archived"`
+	Version             int64  `json:"version"`
 }
 
 func (s *Server) loadAccountView(r *http.Request, bookID, accountID string) (*AccountView, *domain.AppError) {
@@ -608,7 +638,11 @@ func (s *Server) loadAccountView(r *http.Request, bookID, accountID string) (*Ac
 	}
 
 	if av.Class == "ordinary" {
-		// 普通账户余额 = 基准余额 + 其后全部有效变动（含冲回行）
+		// 未核对前只能知道变动额，不能推算账户余额和自由余额。
+		if av.BaselineMinor == nil {
+			return &av, nil
+		}
+		// 普通账户余额 = 期初余额 + 全部有效变动（含冲回行）。
 		var moves int64
 		if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
 			`SELECT COALESCE(SUM(m.delta_minor), 0)
@@ -620,11 +654,7 @@ func (s *Server) loadAccountView(r *http.Request, bookID, accountID string) (*Ac
 			bookID, accountID).Scan(&moves); err != nil {
 			return nil, domain.NewError(domain.CodeTemporary, "计算余额失败")
 		}
-		base := int64(0)
-		if av.BaselineMinor != nil {
-			base = *av.BaselineMinor
-		}
-		bal := base + moves
+		bal := *av.BaselineMinor + moves
 		av.BalanceMinor = &bal
 
 		// 自由余额 = 余额 − 已绑定预留
@@ -1102,6 +1132,14 @@ func (s *Server) reconcileAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if av.Class == "ordinary" && av.BaselineMinor == nil {
+		if in.Mode == "check" {
+			writeError(w, r, domain.ErrValidation("请先补录账户余额"))
+			return
+		}
+		// 兼容旧客户端首次补录提交的 adjust，避免把初始余额记成一笔流水。
+		in.Mode = "baseline"
+	}
 	calculated := int64(0)
 	if av.BalanceMinor != nil {
 		calculated = *av.BalanceMinor
@@ -1124,17 +1162,28 @@ func (s *Server) reconcileAccount(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case "baseline":
-		// baseline 用于未知余额，建立基线不计消费
-		if _, err := s.DB.ExecContext(r.Context(), s.DB.Rebind(
-			`UPDATE accounts SET baseline_at = ?, baseline_minor = ?, version = version + 1
-			  WHERE book_id = ? AND id = ?`),
-			at, in.ActualMinor, c.BookID, accountID); err != nil {
+		// 补录的是截止时刻的实际余额。扣除此前的变动，避免重复计算已有流水。
+		res, err := s.DB.ExecContext(r.Context(),
+			`UPDATE accounts a SET baseline_at = $1, baseline_minor = $2::bigint - (
+			    SELECT COALESCE(SUM(m.delta_minor), 0) FROM movements m
+			    JOIN entry_revisions rv ON rv.id = m.revision_id
+			    JOIN entries e ON e.id = rv.entry_id AND e.book_id = rv.book_id
+			    WHERE m.book_id = a.book_id AND m.account_id = a.id
+			      AND m.effective_at <= $1 AND e.status <> 'voided'
+			  ), version = version + 1
+			  WHERE a.book_id = $3 AND a.id = $4 AND a.version = $5`,
+			at, in.ActualMinor, c.BookID, accountID, expected)
+		if err != nil {
 			writeError(w, r, domain.NewError(domain.CodeTemporary, "建立基线失败"))
 			return
 		}
 		newAv, appErr := s.loadAccountView(r, c.BookID, accountID)
 		if appErr != nil {
 			writeError(w, r, appErr)
+			return
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			writeError(w, r, domain.ErrVersionConflict("账户已被更新，请核对后重试", newAv.Version))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{

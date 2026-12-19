@@ -1,6 +1,6 @@
 {
   "name": "swifttally",
-  "version": "0.0.1-bate",
+  "version": "0.2.3-bata",
   "private": true,
   "scripts": {
     "dev": "next dev",

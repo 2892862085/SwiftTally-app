@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"math"
 	"net/http"
 	"time"
 
@@ -24,6 +25,9 @@ func (s *Server) passwordAuth(register bool) http.HandlerFunc {
 		var in struct {
 			Email    string `json:"email"`
 			Password string `json:"password"`
+			Name     string `json:"display_name,omitempty"`
+			Code     string `json:"code,omitempty"`
+			Token    string `json:"turnstile,omitempty"`
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
 		if _, appErr := readBodyInto(r, &in); appErr != nil {
@@ -34,24 +38,55 @@ func (s *Server) passwordAuth(register bool) http.HandlerFunc {
 		if register {
 			authenticate, status = s.Auth.Register, http.StatusCreated
 		}
-		sess, sessionID, appErr := authenticate(r.Context(), in.Email, in.Password)
+		meta := service.LoginMeta{IP: clientIP(r), Browser: browserName(r.UserAgent())}
+		if register {
+			if e := s.verifyRegistration(r, &meta, in.Email, in.Name, in.Code, in.Token); e != nil {
+				writeError(w, r, e)
+				return
+			}
+		}
+		sess, sessionID, appErr := authenticate(r.Context(), in.Email, in.Password, meta)
 		if appErr != nil {
 			writeError(w, r, appErr)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name: sessionCookieName, Value: sessionID, Path: "/",
-			Expires:  time.Now().Add(s.Auth.SessionTTL),
-			MaxAge:   int(s.Auth.SessionTTL.Seconds()),
-			HttpOnly: true, Secure: s.SecureCookie, SameSite: http.SameSiteLaxMode,
-		})
+		s.writeSessionCookie(w, sessionID, sess.ExpiresAt)
 		writeJSON(w, status, sess)
 	}
 }
 
+func (s *Server) writeSessionCookie(w http.ResponseWriter, id string, expiry time.Time) {
+	w.Header().Set("Cache-Control", "no-store")
+	maxAge := int(math.Ceil(time.Until(expiry).Seconds()))
+	if maxAge <= 0 {
+		maxAge = -1
+		id = ""
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: id, Path: "/", Expires: expiry.UTC(), MaxAge: maxAge, HttpOnly: true, Secure: s.SecureCookie, SameSite: http.SameSiteLaxMode})
+}
+
+func (s *Server) recordActivity(w http.ResponseWriter, r *http.Request) {
+	sess, e := s.requireMutation(r)
+	if e != nil {
+		writeError(w, r, e)
+		return
+	}
+	expiry, e := s.Auth.RecordActivity(r.Context(), sess.SessionID)
+	if e != nil {
+		writeError(w, r, e)
+		return
+	}
+	s.writeSessionCookie(w, sess.SessionID, expiry)
+	writeJSON(w, http.StatusOK, result{"expires_at": expiry})
+}
+
 func (s *Server) getSession(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	sess, appErr := s.requireSession(r)
 	if appErr != nil {
+		if _, err := r.Cookie(sessionCookieName); err == nil && appErr.Code == domain.CodeSessionExpired {
+			s.writeSessionCookie(w, "", time.Unix(1, 0))
+		}
 		writeError(w, r, appErr)
 		return
 	}
@@ -65,10 +100,12 @@ func (s *Server) getSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "读取默认账本失败"))
 		return
 	}
+	// Synchronize pre-upgrade cookies without extending the stored deadline.
+	s.writeSessionCookie(w, sess.SessionID, sess.ExpiresAt)
 	writeJSON(w, http.StatusOK, service.Session{
-		User:          service.Person{ID: sess.UserID, Email: sess.Email, DisplayName: sess.Name},
+		User:          service.Person{Admin: sess.Admin, ID: sess.UserID, Email: sess.Email, DisplayName: sess.Name},
 		CSRFToken:     sess.CSRFToken,
-		ExpiresAt:     store.FormatTime(sess.ExpiresAt),
+		ExpiresAt:     sess.ExpiresAt,
 		DefaultBookID: defaultBookID,
 	})
 }
@@ -83,15 +120,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, appErr)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   s.SecureCookie,
-		SameSite: http.SameSiteLaxMode,
-	})
+	s.writeSessionCookie(w, "", time.Unix(1, 0))
 	writeJSON(w, http.StatusOK, ack("", "logged_out", 0))
 }
 

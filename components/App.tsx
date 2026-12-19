@@ -42,6 +42,7 @@ import { Assistant } from './Assistant'
 import { Templates, Settings, Inbox, PairEditor, Together, Settle, JoinPair } from './More'
 import { Importer } from './Csv'
 import { Login } from './Login'
+import { useSessionActivity } from './useSessionActivity'
 
 const pages = {
   home: Home,
@@ -163,7 +164,8 @@ type LoadedBook = Awaited<ReturnType<typeof loadBook>>
 type Books = { personal: LoadedBook; pair?: LoadedBook }
 
 function Account({ session, onLogout }: { session: api.Session; onLogout: () => void }) {
-  const user = session.user
+  useSessionActivity(session)
+  const [user, setUser] = useState(session.user)
   const [books, setBooks] = useState<Books>()
   const [plans, setPlans] = useState<Record<string, Plan>>({})
   const [settings, setSettings] = useState<api.Settings>()
@@ -263,17 +265,14 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
     setDecorations(localStorage.getItem(decorationsKey) !== 'false')
     route()
     void refreshBooks(controller.signal)
-    const timer = setInterval(() => {
-      if (Date.now() >= Date.parse(session.expires_at)) window.dispatchEvent(new Event('swift:expired'))
-      else setClock(shanghai())
-    }, 30000)
+    const timer = setInterval(() => setClock(shanghai()), 30000)
     window.addEventListener('popstate', route)
     return () => {
       controller.abort()
       clearInterval(timer)
       window.removeEventListener('popstate', route)
     }
-  }, [decorationsKey, refreshBooks, route, session.expires_at])
+  }, [decorationsKey, refreshBooks, route])
 
   async function logout() {
     try {
@@ -344,6 +343,7 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
     function keys(e: KeyboardEvent) {
       if (
         !panel &&
+        !document.querySelector('dialog[open]') &&
         book &&
         !book.archived &&
         !e.ctrlKey &&
@@ -438,6 +438,17 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
         setPreference: savePreference,
         index: current.index,
         user,
+        setUsername: (display_name, title) => {
+          setUser((prev) => ({ ...prev, display_name }))
+          if (title)
+            setBooks(
+              (prev) =>
+                prev && {
+                  ...prev,
+                  personal: { ...prev.personal, book: { ...prev.personal.book, name: title } },
+                },
+            )
+        },
         act,
         refreshBooks,
         logout,

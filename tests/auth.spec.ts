@@ -29,7 +29,9 @@ test('注册校验、重复邮箱、错误密码和重新登录', async ({ page 
   await expect(page.locator('main').getByRole('alert')).toContainText('不一致')
   await page.getByLabel('确认密码').fill(user.password)
   await button('注册').click()
-  await expect(page.getByText('日常钱包', { exact: true }).first()).toBeVisible()
+  for (const name of ['日常钱包', '支付宝', '微信支付']) {
+    await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
+  }
   const original = await (await page.request.get('/api/v1/session')).json()
   const cookie = (await page.context().cookies()).find((c) => c.name === 'st_session')
   expect(cookie).toMatchObject({ httpOnly: true, sameSite: 'Lax' })
@@ -140,4 +142,46 @@ test('退出后其他标签页同步回到登录界面', async ({ page, context 
   await expect(second.getByRole('button', { name: '登录', exact: true })).toBeVisible()
   await expect(second.locator('.shell')).toHaveCount(0)
   await second.close()
+})
+
+test('登录 Cookie 空闲期为半小时，读会话不续期，交互续期需要 CSRF', async ({ request }) => {
+  const response = await request.post('/api/v1/auth/register', {
+    headers: { 'Idempotency-Key': crypto.randomUUID() },
+    data: credentials(),
+  })
+  expect(response.status()).toBe(201)
+  const session = await response.json()
+  const age = Number(response.headers()['set-cookie'].match(/Max-Age=(\d+)/)?.[1])
+  expect(age).toBeGreaterThan(1795)
+  expect(age).toBeLessThanOrEqual(1800)
+  const path = '/api/v1/session'
+  const read = await (await request.get(path)).json()
+  expect(Date.parse(read.expires_at)).toBe(Date.parse(session.expires_at))
+  const send = (csrf: string) =>
+    request.post(path + '/activity', {
+      headers: { 'X-CSRF-Token': csrf, 'Idempotency-Key': crypto.randomUUID() },
+      data: {},
+    })
+  expect((await send('bad-token')).status()).toBe(401)
+  const updated = await send(session.csrf_token)
+  expect(updated.status()).toBe(200)
+  const next = await updated.json()
+  expect(Date.parse(next.expires_at)).toBeGreaterThan(Date.parse(session.expires_at))
+  expect(updated.headers()['cache-control']).toContain('no-store')
+})
+
+test('停留在网页不会自动续期，到时遮住账本并要求重新登录', async ({ page }) => {
+  await page.clock.install()
+  await page.goto('/')
+  await register(page)
+  let renewals = 0
+  page.on('request', (r) => {
+    if (r.url().endsWith('/session/activity')) renewals++
+  })
+  await page.clock.fastForward(29 * 60000)
+  await expect(page.locator('.shell')).toBeVisible()
+  await page.clock.fastForward(61000)
+  await expect(page.locator('main').getByRole('alert')).toContainText('会话已过期')
+  await expect(page.locator('.shell')).toHaveCount(0)
+  expect(renewals).toBe(0)
 })

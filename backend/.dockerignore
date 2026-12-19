@@ -1,0 +1,12 @@
+.cache
+.env*
+**/.env*
+*.key
+*.pem
+*.age
+*.dump
+*.tar*
+bin
+tmp
+*.exe
+*.log

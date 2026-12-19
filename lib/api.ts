@@ -86,7 +86,7 @@ type Options = {
   signal?: AbortSignal
 }
 
-async function request<T>(method: string, path: string, opts: Options = {}): Promise<T> {
+export async function request<T>(method: string, path: string, opts: Options = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   const sessionToken = csrf
   const init: RequestInit = { method, credentials: 'include', signal: opts.signal, headers }
@@ -150,7 +150,13 @@ const del = <T>(path: string, opts: Options = {}) => request<T>('DELETE', path, 
 
 // ---- 契约类型 ----
 
-export type Person = { id: string; email?: string; display_name: string; avatar_url?: string }
+export type Person = {
+  is_admin?: boolean
+  id: string
+  email?: string
+  display_name: string
+  avatar_url?: string
+}
 export type Session = {
   user: Person
   csrf_token: string
@@ -516,9 +522,14 @@ export type Settlement = {
 // ---- 登录与偏好 ----
 
 export const auth = {
-  register: (email: string, password: string) => post<Session>('/auth/register', { email, password }),
+  register: (
+    email: string,
+    password: string,
+    options?: { display_name: string; code: string; turnstile: string },
+  ) => post<Session>('/auth/register', { email, password, ...options }),
   login: (email: string, password: string) => post<Session>('/auth/login', { email, password }),
   getSession: () => get<Session>('/session'),
+  recordActivity: () => post<Pick<Session, 'expires_at'>>('/session/activity', {}),
   logout: () => del<Ack>('/session'),
   getSettings: () => get<Settings>('/me/settings'),
   /** 后端现状：全量替换，须带齐四个开关。 */
@@ -676,6 +687,7 @@ export const entries = {
       currency?: string
       occurred_at: string
       category_id?: string
+      new_category?: NewCategory
       account_id?: string
       merchant?: string
       note?: string

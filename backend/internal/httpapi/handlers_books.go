@@ -174,6 +174,12 @@ func (s *Server) createBook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "创建成员失败"))
 		return
 	}
+	if in.Kind == "personal" {
+		if appErr := service.CreateDefaultAccounts(r.Context(), tx, bookID, sess.UserID); appErr != nil {
+			writeError(w, r, appErr)
+			return
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "提交失败"))
 		return
@@ -253,7 +259,7 @@ func (s *Server) renameBook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := s.DB.ExecContext(r.Context(), s.DB.Rebind(
-		`UPDATE books SET name = ?, version = version + 1, updated_at = ? WHERE id = ?`),
+		`UPDATE books SET name = ?, follows_owner_name=false, version = version + 1, updated_at = ? WHERE id = ?`),
 		in.Name, store.Now(), c.BookID); err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "改名失败"))
 		return
@@ -721,6 +727,21 @@ func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if kind == "grant" {
+		state := "revoked"
+		if newStatus == "approved" {
+			state = "active"
+		}
+		q, e := tx.Exec(r.Context(), "UPDATE grants SET state=?,version=version+1 WHERE id=? AND book_id=? AND state='pending' AND expires_at>now()", state, subjectID, c.BookID)
+		if e != nil {
+			writeError(w, r, unavailable())
+			return
+		}
+		if n, _ := q.RowsAffected(); n != 1 {
+			writeError(w, r, invalid("授权已失效"))
+			return
+		}
+	}
 	// 批准后原子执行一次：配对审批激活成员
 	if newStatus == "approved" && kind == "pairing" {
 		if _, err := tx.Exec(r.Context(),

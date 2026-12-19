@@ -13,15 +13,15 @@ import (
 
 // EntryView 是契约的 Entry 结构。
 type EntryView struct {
-	ID       string         `json:"id"`
-	Kind     string         `json:"kind"`
-	Status   string         `json:"status"`
-	Version  int64          `json:"version"`
-	Data     map[string]any `json:"data"`
-	Splits   []map[string]any `json:"splits,omitempty"`
-	RefundableMinor *int64  `json:"refundable_minor,omitempty"`
-	ClaimRemainingMinor *int64 `json:"claim_remaining_minor,omitempty"`
-	CreatedAt string        `json:"created_at"`
+	ID                  string           `json:"id"`
+	Kind                string           `json:"kind"`
+	Status              string           `json:"status"`
+	Version             int64            `json:"version"`
+	Data                map[string]any   `json:"data"`
+	Splits              []map[string]any `json:"splits,omitempty"`
+	RefundableMinor     *int64           `json:"refundable_minor,omitempty"`
+	ClaimRemainingMinor *int64           `json:"claim_remaining_minor,omitempty"`
+	CreatedAt           string           `json:"created_at"`
 }
 
 func (s *Server) loadEntryView(r *http.Request, bookID, entryID string) (*EntryView, *domain.AppError) {
@@ -430,15 +430,16 @@ func (s *Server) reviseEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		AmountMinor int64  `json:"amount_minor"`
-		Currency    string `json:"currency"`
-		OccurredAt  string `json:"occurred_at"`
-		CategoryID  string `json:"category_id,omitempty"`
-		AccountID   string `json:"account_id,omitempty"`
-		Merchant    string `json:"merchant,omitempty"`
-		Note        string `json:"note,omitempty"`
-		Reason      string `json:"reason"`
-		Tags        []string `json:"tags,omitempty"`
+		AmountMinor int64                `json:"amount_minor"`
+		Currency    string               `json:"currency"`
+		OccurredAt  string               `json:"occurred_at"`
+		CategoryID  string               `json:"category_id,omitempty"`
+		NewCategory *service.NewCategory `json:"new_category,omitempty"`
+		AccountID   string               `json:"account_id,omitempty"`
+		Merchant    string               `json:"merchant,omitempty"`
+		Note        string               `json:"note,omitempty"`
+		Reason      string               `json:"reason"`
+		Tags        []string             `json:"tags,omitempty"`
 	}
 	if _, appErr := readBodyInto(r, &in); appErr != nil {
 		writeError(w, r, appErr)
@@ -550,6 +551,20 @@ func (s *Server) reviseEntry(w http.ResponseWriter, r *http.Request) {
 		accountID = oldAccountID.String
 	}
 	categoryID := in.CategoryID
+	if (kind == "expense" || kind == "income") && (in.NewCategory != nil || categoryID != "") {
+		id, created, e := s.Ledger.ResolveCategory(r.Context(), tx, c.BookID, kind, categoryID, in.NewCategory, sess.UserID)
+		if e != nil {
+			writeError(w, r, e)
+			return
+		}
+		categoryID = id
+		if created {
+			if _, err = tx.Exec(r.Context(), "UPDATE categories SET automatic=true,icon='builtin:paw' WHERE id=?", id); err != nil {
+				writeError(w, r, unavailable())
+				return
+			}
+		}
+	}
 	if categoryID == "" && oldCategoryID.Valid {
 		categoryID = oldCategoryID.String
 	}

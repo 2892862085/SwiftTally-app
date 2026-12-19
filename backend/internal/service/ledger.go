@@ -186,6 +186,9 @@ func (l *Ledger) ResolveCategory(ctx context.Context, tx *store.Tx,
 
 	// 新分类：按唯一键查找复用
 	name := strings.TrimSpace(newCategory.Name)
+	if len([]rune(name)) > 24 {
+		return "", false, domain.ErrValidation("分类名最多 24 个字符")
+	}
 	if name == "" {
 		return "", false, domain.ErrValidation("新分类名称不能为空").
 			WithField("/new_category/name", "REQUIRED", "名称必填")
@@ -213,6 +216,9 @@ func (l *Ledger) ResolveCategory(ctx context.Context, tx *store.Tx,
 		parentKey = newCategory.ParentID
 	}
 
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext(?))", bookID+":"+direction+":"+parentKey+":"+normalized); err != nil {
+		return "", false, domain.NewError(domain.CodeTemporary, "锁定分类失败")
+	}
 	var existingID string
 	var archivedAt sql.NullTime
 	err := tx.QueryRow(ctx,

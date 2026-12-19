@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/2892862085/SwiftTally-app/backend/internal/cache"
+	"github.com/2892862085/SwiftTally-app/backend/internal/captcha"
 	"github.com/2892862085/SwiftTally-app/backend/internal/domain"
 	"github.com/2892862085/SwiftTally-app/backend/internal/service"
 	"github.com/2892862085/SwiftTally-app/backend/internal/storage"
@@ -15,11 +17,14 @@ import (
 
 // Server 汇聚依赖并提供处理器。
 type Server struct {
-	Ledger *service.Ledger
-	Auth   *service.Auth
-	DB     *store.DB
+	Captcha captcha.Renderer
+	Ledger  *service.Ledger
+	Auth    *service.Auth
+	DB      *store.DB
 	// Storage 承载私有附件与导出文件。为空时附件与导出相关操作返回 503。
 	Storage *storage.Store
+	// Cache 承载可重建的短命数据（图形验证码、注册限流）。为空或不可用时回退主库。
+	Cache *cache.Store
 	// SecureCookie 决定是否给 Cookie 加 Secure。生产必须为 true。
 	SecureCookie bool
 }
@@ -34,10 +39,12 @@ func NewServer(ledger *service.Ledger, auth *service.Auth, db *store.DB, secure 
 
 // Register 注册全部路由。
 func (s *Server) Register(rt *Router) {
-	// ---- 登录与偏好（7）----
+	s.settingsRoutes(rt)
+	// ---- 登录与偏好 ----
 	rt.Handle("POST", "/api/v1/auth/register", s.passwordAuth(true))
 	rt.Handle("POST", "/api/v1/auth/login", s.passwordAuth(false))
 	rt.Handle("GET", "/api/v1/session", s.getSession)
+	rt.Handle("POST", "/api/v1/session/activity", s.recordActivity)
 	rt.Handle("DELETE", "/api/v1/session", s.logout)
 	rt.Handle("GET", "/api/v1/me/settings", s.getSettings)
 	rt.Handle("PUT", "/api/v1/me/settings", s.saveSettings)

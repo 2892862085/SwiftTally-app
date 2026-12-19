@@ -16,10 +16,11 @@ import (
 // 契约中 EntryInput 是 Spend | Earn | Transfer | Borrow | Repayment | PersonalDebt
 // 的联合类型。此处用单一结构体承载并按 kind 分派，未声明字段在解码层拒绝。
 type EntryInput struct {
-	Kind       string `json:"kind"`
-	AmountMinor int64 `json:"amount_minor"`
-	Currency   string `json:"currency"`
-	OccurredAt string `json:"occurred_at"`
+	FromMCP     bool   `json:"-"`
+	Kind        string `json:"kind"`
+	AmountMinor int64  `json:"amount_minor"`
+	Currency    string `json:"currency"`
+	OccurredAt  string `json:"occurred_at"`
 
 	Note          string   `json:"note,omitempty"`
 	Tags          []string `json:"tags,omitempty"`
@@ -32,10 +33,10 @@ type EntryInput struct {
 	NewCategory *NewCategory `json:"new_category,omitempty"`
 
 	// 普通收支
-	AccountID      string     `json:"account_id,omitempty"`
-	ClaimMinor     int64      `json:"claim_minor,omitempty"`
-	OutsideBudget  bool       `json:"outside_budget,omitempty"`
-	GoalUses       []GoalUse  `json:"goal_uses,omitempty"`
+	AccountID     string    `json:"account_id,omitempty"`
+	ClaimMinor    int64     `json:"claim_minor,omitempty"`
+	OutsideBudget bool      `json:"outside_budget,omitempty"`
+	GoalUses      []GoalUse `json:"goal_uses,omitempty"`
 
 	// 转账
 	FromAccountID string `json:"from_account_id,omitempty"`
@@ -79,13 +80,13 @@ type PaymentPart struct {
 
 // Receipt 是正式入账回执。
 type Receipt struct {
-	ID              string         `json:"id"`
-	Status          string         `json:"status"`
-	Version         int64          `json:"version"`
-	BookSeq         int64          `json:"book_seq"`
-	Impact          Impact         `json:"impact"`
-	CategoryID      string         `json:"category_id,omitempty"`
-	CategoryCreated bool           `json:"category_created,omitempty"`
+	ID              string `json:"id"`
+	Status          string `json:"status"`
+	Version         int64  `json:"version"`
+	BookSeq         int64  `json:"book_seq"`
+	Impact          Impact `json:"impact"`
+	CategoryID      string `json:"category_id,omitempty"`
+	CategoryCreated bool   `json:"category_created,omitempty"`
 }
 
 // Impact 是本次入账的受影响范围。
@@ -294,13 +295,22 @@ func (l *Ledger) postSpendOrEarn(ctx context.Context, tx *store.Tx, c Context,
 		}
 	}
 
+	if created {
+		if _, err := tx.Exec(ctx, "UPDATE categories SET automatic=true,icon='builtin:paw' WHERE id=?", catID); err != nil {
+			return nil, domain.NewError(domain.CodeTemporary, "设置分类失败")
+		}
+	}
+	source := "web"
+	if in.FromMCP {
+		source = "mcp"
+	}
 	// 写流水与版本
 	entryID := store.NewID("ent")
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO entries (id, book_id, kind, status, current_version, source,
 		                      created_at, created_by, version)
-		 VALUES (?, ?, ?, 'posted', 1, 'web', ?, ?, 1)`,
-		entryID, c.BookID, in.Kind, store.Now(), c.UserID); err != nil {
+		 VALUES (?, ?, ?, 'posted', 1, ?, ?, ?, 1)`,
+		entryID, c.BookID, in.Kind, source, store.Now(), c.UserID); err != nil {
 		return nil, domain.NewError(domain.CodeTemporary, "写流水失败")
 	}
 

@@ -3,9 +3,7 @@ import { Backspace, CaretDown, Check, Heart, Info as InfoIcon } from '@phosphor-
 import {
   calculate,
   cents,
-  expenseCats,
   id,
-  incomeCats,
   isBack,
   monthOf,
   raw,
@@ -17,9 +15,10 @@ import {
   type Kind,
 } from '@/lib/ledger'
 import { draftKey, useApp } from './context'
+import { CategoryIcon, categoryNames } from './CategoryIcon'
 import { DateField } from './Calendar'
 import { Cat } from './Art'
-import { Field, Info, Mark, Modal, Segment } from './UI'
+import { Field, Info, Modal, Segment } from './UI'
 import * as api from '@/lib/api'
 import { postItem, reviseItem } from '@/lib/remote'
 
@@ -42,7 +41,7 @@ export function EntryEditor({
     id: id(),
     kind: '支出',
     time: now,
-    category: '餐饮',
+    category: categoryNames(index.categories)[0] || '',
     account: book.accounts[0]?.name || '',
     title: '',
     source: '手记',
@@ -71,13 +70,16 @@ export function EntryEditor({
   const kind = entry.kind,
     linked = !!entry.origin,
     moving = transfer(kind)
-  const categories = kind === '收入' ? incomeCats : expenseCats
+  const categories = categoryNames(index.categories, kind === '收入')
+  const [typing, setTyping] = useState(false)
+  const categoryIcon = (name: string) =>
+    index.categories.find((c) => c.kind === (kind === '收入' ? 'income' : 'expense') && c.name === name)?.icon
   const goal = book.goals.find((g) => g.id === entry.goal)
   const set = (part: Partial<Item>) => setEntry((e) => ({ ...e, ...part }))
   function changeKind(k: Kind) {
     set({
       kind: k,
-      category: k === '收入' ? '工资' : k === '支出' ? '餐饮' : '',
+      category: k === '收入' || k === '支出' ? categoryNames(index.categories, k === '收入')[0] || '' : '',
       to: transfer(k)
         ? book.accounts.find((a) => a.name !== entry.account && (k !== '还款' || a.kind === '信用卡'))?.name
         : undefined,
@@ -86,6 +88,7 @@ export function EntryEditor({
     setUse('')
     setClaim('')
     setExpanded(false)
+    setTyping(false)
   }
   // 会话失效会立即卸载编辑器，不能等关闭弹窗才保存输入。
   useEffect(() => {
@@ -131,6 +134,10 @@ export function EntryEditor({
   async function save() {
     if (lock.current) return
     setError('')
+    if (ordinary && !entry.category.trim()) {
+      setError('请选择或输入分类')
+      return
+    }
     if (!amount || (issue && check)) {
       setError(issue || '请输入金额')
       return
@@ -419,31 +426,52 @@ export function EntryEditor({
           </small>
         )}
         {ordinary && (
-          <div className="categories">
-            {(expanded ? categories : categories.slice(0, 4)).map((c) => (
-              <button
-                className={!expanded && categories.length > 4 && c === categories[3] ? 'fourth' : ''}
-                key={c}
-                aria-pressed={entry.category === c}
-                onClick={() => set({ category: c })}
-              >
-                <Mark name={c} />
-                {c}
-              </button>
-            ))}
-            {categories.length > 4 && (
+          <>
+            <div className="categories">
+              {(expanded ? categories : categories.slice(0, 4)).map((c) => (
+                <button
+                  className={!expanded && c === categories[3] ? 'fourth' : ''}
+                  key={c}
+                  aria-pressed={entry.category === c}
+                  onClick={() => {
+                    set({ category: c })
+                    setTyping(false)
+                  }}
+                >
+                  <CategoryIcon value={categoryIcon(c)} />
+                  <span className="truncate w-full">{c}</span>
+                </button>
+              ))}
               <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
                 <span className="mark">
                   <CaretDown size={17} />
                 </span>
                 {expanded
                   ? '收起'
-                  : categories.slice(0, 4).includes(entry.category)
+                  : !entry.category || categories.slice(0, 4).includes(entry.category)
                     ? '更多'
                     : entry.category}
               </button>
+            </div>
+            {expanded && (
+              <div className="flex items-center gap-2">
+                <CategoryIcon value={categoryIcon(entry.category)} />
+                <input
+                  aria-label="输入新分类"
+                  maxLength={24}
+                  placeholder="输入新分类，保存后可复用"
+                  value={typing ? entry.category : ''}
+                  onChange={(e) => {
+                    setTyping(true)
+                    set({ category: e.target.value })
+                  }}
+                  onBlur={() => {
+                    if (typing) set({ category: entry.category.trim() })
+                  }}
+                />
+              </div>
             )}
-          </div>
+          </>
         )}
         <div className={book.shared ? '' : 'grid grid-cols-[2fr_3fr] gap-2'}>
           {!book.shared && (

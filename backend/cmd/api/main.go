@@ -19,6 +19,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/lib/pq"
 
+	"github.com/2892862085/SwiftTally-app/backend/internal/cache"
 	"github.com/2892862085/SwiftTally-app/backend/internal/httpapi"
 	"github.com/2892862085/SwiftTally-app/backend/internal/service"
 	"github.com/2892862085/SwiftTally-app/backend/internal/storage"
@@ -42,6 +43,23 @@ func main() {
 	auth := service.NewAuth(db)
 
 	srv := httpapi.NewServer(ledger, auth, db, envOr("ST_SECURE_COOKIE", "true") == "true")
+	defer srv.Captcha.Close()
+
+	// 可选 Redis 加速层：未配置或连不上时自动回退主库，不阻断启动。
+	if c := cache.New(); c.Enabled() {
+		defer c.Close()
+		srv.Cache = c
+		pingCtx, cancelPing := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := c.Ping(pingCtx); err != nil {
+			log.Printf("[warn] Redis 不可用，本次运行回退主库：%v", err)
+			srv.Cache = nil
+		} else {
+			log.Printf("Redis 已连接，短命数据（图形验证码、注册限流）走缓存")
+		}
+		cancelPing()
+	} else {
+		log.Printf("[warn] 未设置 ST_REDIS_ADDR，图形验证码与注册限流直接读写主库")
+	}
 
 	// 私有对象存储
 	if root := os.Getenv("ST_STORAGE_ROOT"); root != "" {
@@ -98,9 +116,13 @@ func main() {
 		}
 	}()
 
+	background, cancelJobs := context.WithCancel(context.Background())
+	go srv.RunExpiryCleanup(background)
+	go srv.RunEmailBackups(background)
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
+	cancelJobs()
 	log.Printf("收到退出信号，优雅关闭中")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

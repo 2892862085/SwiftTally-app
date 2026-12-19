@@ -2,12 +2,14 @@
 import { useState, type FormEvent } from 'react'
 import { Eye, EyeSlash } from '@phosphor-icons/react'
 import * as api from '@/lib/api'
+import { SignupChecks } from './SignupChecks'
 import { Cat } from './Art'
 
 export function Login({ onSuccess, notice }: { onSuccess: (session: api.Session) => void; notice: string }) {
   const [register, setRegister] = useState(false)
   const [email, setEmail] = useState('')
   const [visible, setVisible] = useState(false)
+  const [attempt, setAttempt] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(notice)
 
@@ -30,9 +32,17 @@ export function Login({ onSuccess, notice }: { onSuccess: (session: api.Session)
     setError('')
     setBusy(true)
     try {
-      const authenticate = register ? api.auth.register : api.auth.login
-      onSuccess(await authenticate(email.trim(), password))
+      onSuccess(
+        register
+          ? await api.auth.register(email.trim(), password, {
+              display_name: String(data.get('display_name') || '').trim(),
+              code: String(data.get('code') || ''),
+              turnstile: String(data.get('cf-turnstile-response') || ''),
+            })
+          : await api.auth.login(email.trim(), password),
+      )
     } catch (err) {
+      setAttempt((n) => n + 1)
       setError(api.isApiError(err) ? err.message : '暂时无法连接服务器，请稍后重试')
     } finally {
       setBusy(false)
@@ -46,7 +56,7 @@ export function Login({ onSuccess, notice }: { onSuccess: (session: api.Session)
           <Cat wink={!register} className="mx-auto mb-2 w-20" />
           <h1>爪爪记账</h1>
           <p className="mt-1 text-muted text-sm">
-            {register ? '注册后将为你创建个人账本和日常钱包' : '登录你的账号，继续记账'}
+            {register ? '个人账本预设日常钱包、支付宝和微信支付' : '登录你的账号，继续记账'}
           </p>
         </header>
         <form className="stack" method="post" onSubmit={submit} aria-busy={busy}>
@@ -65,6 +75,17 @@ export function Login({ onSuccess, notice }: { onSuccess: (session: api.Session)
               onChange={(e) => setEmail(e.target.value)}
             />
           </label>
+          {register && (
+            <label className="field">
+              <span>用户名</span>
+              <input
+                name="display_name"
+                maxLength={24}
+                autoComplete="nickname"
+                placeholder="选填，默认使用邮箱前缀"
+              />
+            </label>
+          )}
           <div className="field">
             <label htmlFor="password">密码</label>
             <div className="relative">
@@ -101,6 +122,7 @@ export function Login({ onSuccess, notice }: { onSuccess: (session: api.Session)
               />
             </label>
           )}
+          {register && <SignupChecks email={email.trim()} attempt={attempt} />}
           {error && (
             <p role="alert" className="error">
               {error}

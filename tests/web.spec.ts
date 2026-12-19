@@ -2,6 +2,42 @@ import { test, expect, type Page } from '@playwright/test'
 import { register } from './auth'
 const btn = (p: Page, name: string | RegExp) =>
   p.getByRole('button', { name, exact: typeof name === 'string' })
+
+test('默认钱包可直接转账，刷新后保留转出和转入账户', async ({ page }) => {
+  await page.goto('/b/personal/accounts')
+  await register(page)
+  await expect(page.getByRole('button', { name: '补录余额' })).toHaveCount(3)
+  await btn(page, '转账或还款').click()
+  const from = page.getByRole('combobox', { name: '转出账户' })
+  const to = page.getByRole('combobox', { name: '转入账户' })
+  await expect(from).toHaveValue('日常钱包')
+  await expect(from.locator('option')).toHaveText(['日常钱包', '支付宝', '微信支付'])
+  await from.selectOption('微信支付')
+  await to.selectOption('支付宝')
+  await page.getByLabel('金额', { exact: true }).fill('16.80')
+  await btn(page, /保存转账/).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.goto('/b/personal/entries')
+  await expect(page.locator('.entry').filter({ hasText: '微信支付 → 支付宝' })).toContainText('16.80')
+
+  // 先转账再补录实际余额，不应重复计算转入的 16.80 元。
+  await page.goto('/b/personal/accounts')
+  const alipay = page.getByRole('heading', { name: '支付宝', exact: true }).locator('../../..')
+  await alipay.getByRole('button', { name: '补录余额' }).click()
+  await page.getByLabel('实际余额').fill('120.50')
+  await btn(page, '确认调整期初余额').click()
+  await expect(alipay).toContainText('120.50')
+  await page.reload()
+  await expect(alipay).toContainText('120.50')
+  await expect(page.getByRole('button', { name: '补录余额' })).toHaveCount(2)
+  const session = await (await page.request.get('/api/v1/session')).json()
+  const accounts = await page.request.get('/api/v1/books/' + session.default_book_id + '/accounts')
+  const { items } = await accounts.json()
+  expect(items[1]).toMatchObject({ name: '支付宝', baseline_minor: 10370, balance_minor: 12050 })
+  expect(items[2]).not.toHaveProperty('balance_minor')
+  expect(items[2]).not.toHaveProperty('free_minor')
+})
+
 test('手机端新增、刷新、更正和作废', async ({ page: p }) => {
   await p.setViewportSize({ width: 390, height: 844 })
   await p.goto('/')

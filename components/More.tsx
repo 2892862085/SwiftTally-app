@@ -1,3 +1,4 @@
+import { SettingsPanels } from './SettingsPanels'
 import { useEffect, useState } from 'react'
 import { ArrowRight, CaretRight, Heart } from '@phosphor-icons/react'
 import { active, cents, dayLabel, raw, together, type Item } from '@/lib/ledger'
@@ -11,7 +12,14 @@ export function Settings() {
     <div className="stack">
       <section className="card stack">
         <h2>设置</h2>
-        <div className="notice">当前账号 · {user.email || user.display_name}</div>
+        <div className="notice">
+          <b>
+            {user.display_name}
+            {user.is_admin ? ' · 管理员' : ''}
+          </b>
+          <small className="block">当前账号 · {user.email}</small>
+        </div>
+        <SettingsPanels />
         <div className="grid grid-cols-2 gap-2">
           {!book.shared && (
             <button className="soft" onClick={() => go('accounts')}>
@@ -43,10 +51,6 @@ export function Settings() {
             />
           </label>
         ))}
-        <details>
-          <summary>AI 与外部连接</summary>
-          <p>站内助手按账本隔离对话，外部 Agent 需在授权页逐本授权。</p>
-        </details>
         <button className="soft" onClick={logout}>
           退出登录
         </button>

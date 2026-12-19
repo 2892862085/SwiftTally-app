@@ -1,8 +1,6 @@
 # SwiftTally 统一 API 接口文档
 
-**契约 1.0.0　·　2026-12-17　·　待实现**
-
-交付对象为 Vue 3 前端与 Go 后端。共 139 个网页 HTTP 操作、3 个内部任务操作和 9 个 MCP 工具。项目中的 Next.js 本机版仅供交互参考。本文是设计与验收基线，未连接实际银行、贷款机构或线上服务。
+**基础契约 1.0.0**　·　当前 Next.js 和 Go 版的注册、用户管理、分类、AI 与 10 个 MCP 工具详见[设置与接入](settings.md)。早期设计与本页增补冲突时以增补为准。
 
 ## 使用方式
 
@@ -95,9 +93,10 @@
 
 | 方法与路径 | 操作 / 权限 | 功能和约束 | 参数 → 成功返回 |
 | --- | --- | --- | --- |
-| `POST /api/v1/auth/register` | **注册并登录**<br>`register` · 公开 | 原子创建个人本、日常钱包和默认分类，重复邮箱返回 409 EMAIL_TAKEN | 体 Credentials → 201 Session |
+| `POST /api/v1/auth/register` | **注册并登录**<br>`register` · 公开 | 原子创建个人本、日常钱包、支付宝、微信支付和默认分类，重复邮箱返回 409 EMAIL_TAKEN | 体 Credentials → 201 Session |
 | `POST /api/v1/auth/login` | **邮箱密码登录**<br>`login` · 公开 | 邮箱或密码错误返回 401 INVALID_CREDENTIALS | 体 Credentials → 200 Session |
 | `GET /api/v1/session` | **读取当前会话**<br>`getSession` · 本人 | 刷新页面获取用户、默认账本和当前防伪令牌。 | 无额外参数 → `200 Session` |
+| `POST /api/v1/session/activity` | **用户操作续期**<br>`recordActivity` · 本人 | 操作时更新 30 分钟空闲期限，单次登录最长 30 天。仅检查会话不续期。 | CSRF 与幂等键 → `200` 返回 `expires_at` 并更新 Cookie |
 | `DELETE /api/v1/session` | **退出当前设备**<br>`logout` · 本人 | 使会话失效并清除 Cookie，前端清除当前用户缓存。 | 无额外参数 → `200 Ack` |
 | `GET /api/v1/me/settings` | **读取个人偏好**<br>`getSettings` · 本人 | 获取金额遮挡、提醒、AI 和离线设置。 | 无额外参数 → `200 Settings` |
 | `PUT /api/v1/me/settings` | **替换个人偏好**<br>`saveSettings` · 本人 | 关闭 AI 时同时停用以后模型调用和未完成的自动任务。 | 版本，体 `Preferences` → `200 Settings` |
@@ -110,7 +109,7 @@
 | 方法与路径 | 操作 / 权限 | 功能和约束 | 参数 → 成功返回 |
 | --- | --- | --- | --- |
 | `GET /api/v1/books` | **列出可访问账本**<br>`listBooks` · 本人 | 仅包含本人可见的有效或等待配对的账本。 | 查 `limit?:limit`、`cursor?:cursor` → `200 BookPage` |
-| `POST /api/v1/books` | **新建账本**<br>`createBook` · 本人 | 个人本立即生效，情侣本进入待邀请，锁定币种与时区。 | 体 `CreateBookInput` → `201 Book` |
+| `POST /api/v1/books` | **新建账本**<br>`createBook` · 本人 | 个人本立即生效并创建日常钱包、支付宝和微信支付。情侣本进入待邀请，不创建个人账户。锁定币种与时区。 | 体 `CreateBookInput` → `201 Book` |
 | `GET B` | **读取账本及成员**<br>`getBook` · 成员 | 返回当前状态、成员、版本和增量同步起点。 | 无额外参数 → `200 Book` |
 | `PATCH B` | **修改账本名称**<br>`renameBook` · 成员 | 个人本直接改名，情侣本需对方确认。 | 版本，体 `RenameBookInput` → `200 Book` 或 `202 Approval` |
 | `POST B/invites` | **创建一次性邀请**<br>`invitePartner` · 邀请人 | 仅未配对的发起人操作，24 小时有效，换新作废原链接。 | 无额外参数 → `201 Invitation` |
@@ -324,21 +323,22 @@ CSV 默认由浏览器解码映射为行，失败和疑似重复逐条返回。
 
 ## 外部 MCP 工具
 
-外部入口为 `/mcp`。实现 Streamable HTTP，协商基线 2025-11-25。POST 承载 JSON-RPC，GET 支持服务器事件流或明确返回 405。无独立“记账成功”REST 捷径。OAuth 服务独立部署，授权码配合 PKCE，发现文档由授权服务与资源服务器提供。无凭证响应 HTTP 401 和资源发现信息。校验目标受众、过期时间、请求来源、连接授权、当前成员关系及双方同意状态。只暴露当前获准的工具。
+外部入口为 `/mcp`。使用 Streamable HTTP，协商基线 2025-11-25。POST 承载 JSON-RPC，GET 返回 405。当前使用用户在设置里创建的 Bearer 密钥，仅展示连接已获准的工具。每次检查到期时间、请求来源、连接授权、当前成员关系及双方同意状态。
 
 客户端初始化后用 `tools/list` 获取定义，`tools/call` 按名称调用。`mcp-tools.json` 中 tools 数组是工具定义，scopes 是服务端授权映射。成功结果按 outputSchema 放入 structuredContent，并附可读 content。协议错误走 JSON-RPC，业务失败返回 isError=true 与可纠正原因，不能据此推断已入账。
 
 | 工具 / 范围 | 功能 | 入参与返回字段 | 复用操作 |
 | --- | --- | --- | --- |
 | `books_list`<br>`books:read` | **查看获授权账本**。仅列连接有权访问的账本别名、ID、币种和时区。 | 无 → `books:*VisibleBook` | listBooks |
-| `entry_options`<br>`drafts:write` | **查询草稿候选项**。返回分类、脱敏账户和成员别名。共同本账户列表为空，始终不含余额。 | `book_id:id` → `categories:*VisibleOption`、`accounts:*VisibleOption`、`members:*VisibleOption` | listCategories / listAccounts |
+| `entry_options`<br>`options:read` | **查询草稿候选项**。返回分类、收支方向、脱敏账户和成员别名。共同本账户列表为空，始终不含余额。 | `book_id:id` → `categories:*VisibleOption`、`accounts:*VisibleOption`、`members:*VisibleOption` | listCategories / listAccounts |
 | `entries_search`<br>`entries:read` | **按条件查询明细**。日期跨度不超过 93 天，每页最多 50 条。隐去原图、备注、商户原文和订单号。 | `book_id:id`、`from:date`、`to:date`、`category_id?:id`、`kind?:str`、`cursor?:cursor`、`limit?:limit` → `items:*VisibleLine`、`next_cursor?:cursor` | listEntries |
-| `spending_summary`<br>`reports:read` | **分析消费和月均**。返回汇总与报告引用。月均按结束日前完整自然月计算，不返回债务明细。 | `book_id:id`、`from:date`、`to:date`、`group_by?:category/day/month`、`window?:window` → `net_expense_minor:delta`、`income_minor:amt`、`average_minor?:delta`、`included_count:n`、`change_minor?:delta`、`groups:*Breakdown`、`report_id:id` | spendingReport / monthlyAverage |
+| `spending_summary`<br>`reports:read` | **分析消费和月均**。返回收支汇总和分组净消费。月均按结束日前完整自然月计算，不返回债务明细。 | `book_id:id`、`from:date`、`to:date`、`group_by?:category/day/month`、`window?:window` → `net_expense_minor:delta`、`income_minor:amt`、`average_minor?:delta`、`included_count:n`、`changes:*Breakdown` | spendingReport / monthlyAverage |
 | `budget_status`<br>`reports:read` | **查询月度预算**。只返回预算与预算内待付，隐藏私人账户余额。 | `book_id:id`、`month:month` → `limit_minor:amt`、`remaining_minor:delta`、`pending_minor:amt`、`daily_minor:amt`、`gap_minor:amt` | getBudget |
 | `goals_list`<br>`goals:read` | **查看可见目标**。只展示获授权目标进度和主动公开的承诺。 | `book_id:id` → `goals:*VisibleGoal` | listGoals |
 | `savings_simulate`<br>`plans:simulate` | **试算目标**。只返回简化试算和缺项，不返回候选写入权限。共同场景只用已公开承诺。 | `book_id:id`、`goal_id:id`、`target_minor?:money`、`deadline?:date` → `scenarios:*Scenario`、`missing:*str` | simulateSavings |
+| `entry_record`<br>`entries:write` | **直接记账**。个人本显式授权，默认关闭。 | `book_id`、`request_id`、`kind`、`amount_minor`、`currency`、`occurred_at`、`account_id`、`category_id`、`merchant?` → `entry_id`、`status` | postEntry |
 | `entry_prepare`<br>`drafts:write` | **起草一笔收支**。只建 15 分钟草稿。个人收支需账户，情侣支出用 payer 与 split。缺关键字段先追问，复用 request_id 不能改变内容。 | `book_id:id`、`request_id:key`、`kind:expense/income`、`amount_minor:money`、`currency:cur`、`occurred_at:time`、`account_id?:id`、`category_id?:id`、`new_category?:NewCategory`、`payer?:self/partner`、`split?:equal/custom`、`self_share_minor?:amt` → `draft_id:id`、`status:=pending_review`、`self_share_minor?:amt`、`receivable_minor?:amt`、`review_path:path`、`expires_at:time`、`warnings?:*str` | 草稿服务 → getDraft / confirmDraft（仅网页本人） |
-| `draft_status`<br>`drafts:write` | **查询草稿回执**。只查由当前连接创建且权限仍有效的草稿。正式入账后才能提供流水编号。 | `book_id:id`、`draft_id:id` → `status:pending_review/awaiting_approval/posted/cancelled/expired`、`entry_id?:id` | getDraft 的只读投影 |
+| `draft_status`<br>`drafts:read` | **查询草稿回执**。只查由当前连接创建且权限仍有效的草稿。正式入账后才能提供流水编号。 | `book_id:id`、`draft_id:id` → `status:pending_review/awaiting_approval/posted/cancelled/expired`、`entry_id?:id` | getDraft 的只读投影 |
 
 个人草稿输入账户与收支分类。共同草稿选择付款人和分摊，custom 还须传 self_share_minor。权限不足或关键字段缺失时先补齐。entry_prepare 仅返回待核对草稿和网页路径，15 分钟失效，request_id 在当前连接和账本内去重。本人登录网页确认后，draft_status 查到 posted 和 entry_id 才能宣称成功。外部 Agent 不得访问自动计划应用、删除、结算确认与网页审批。
 

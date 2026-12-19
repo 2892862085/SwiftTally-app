@@ -4,6 +4,7 @@ import type { NextConfig } from 'next'
 // 生产由网关做同样的事，这里只是让本地联调与生产同构。
 const backend = process.env.SWIFTTALLY_API || 'http://127.0.0.1:8080'
 const config: NextConfig = {
+  output: process.env.ST_STANDALONE === '1' ? 'standalone' : undefined,
   devIndicators: false,
   experimental: { optimizePackageImports: ['@phosphor-icons/react'] },
   async rewrites() {

@@ -1,0 +1,98 @@
+# 爪爪记账 · SwiftTally 容器编排
+#
+# 四个容器：backend（网关+API+worker）、frontend、redis、db
+#
+# 拓扑：backend(nginx:80) -> 回环 api:8080 / frontend:3000
+#       backend 内 worker -> 回环 127.0.0.1:8081（内部监听器）
+#       api -> db / redis
+#
+# 镜像部署请运行 docker compose pull 和 docker compose up -d
+# 访问：http://127.0.0.1:3000
+
+name: swifttally
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-swifttally}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置数据库密码}
+      POSTGRES_DB: ${POSTGRES_DB:-swifttally}
+      TZ: Asia/Shanghai
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-swifttally} -d ${POSTGRES_DB:-swifttally}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [app]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # 缓存可重建，不持久化；appendonly 关闭以减少磁盘写入
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [app]
+
+  # 后端：nginx 网关 + Go API + Go worker + 迁移，同容器内走回环
+  backend:
+    image: ghcr.io/2892862085/swifttally-backend:${ST_VERSION:-0.2.3-bata}
+    restart: unless-stopped
+    environment:
+      ST_DB_DSN: ${ST_DB_DSN:-postgres://${POSTGRES_USER:-swifttally}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-swifttally}?sslmode=disable}
+      ST_REDIS_ADDR: redis:6379
+      # 仅回环监听：对外只经 nginx，内部监听器供 worker 调用
+      ST_PUBLIC_ADDR: "127.0.0.1:8080"
+      ST_INTERNAL_ADDR: "127.0.0.1:8081"
+      ST_INTERNAL_BASE: http://127.0.0.1:8081
+      # 本地 HTTP 开发必须关闭；生产走 HTTPS 时改回 true
+      ST_SECURE_COOKIE: ${ST_SECURE_COOKIE:-false}
+      ST_PUBLIC_URL: ${ST_PUBLIC_URL:-http://127.0.0.1:3000}
+      ST_SETTINGS_KEY: ${ST_SETTINGS_KEY:?请在 .env 中设置站点密钥}
+      ST_BACKUP_PASSWORD: ${ST_BACKUP_PASSWORD:-}
+      ST_STORAGE_ROOT: /var/lib/swifttally/storage
+      ST_STORAGE_SECRET: ${ST_STORAGE_SECRET:?请在 .env 中设置文件签名密钥}
+      # 签发地址必须走网关，浏览器才能同源访问
+      ST_STORAGE_BASE_URL: ${ST_STORAGE_BASE_URL:-http://127.0.0.1:3000/storage}
+      ST_ALLOW_LOCAL_SERVICES: ${ST_ALLOW_LOCAL_SERVICES:-false}
+      TZ: Asia/Shanghai
+    volumes:
+      - storage_data:/var/lib/swifttally/storage
+    ports:
+      - "${WEB_PORT:-3000}:80"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1/api/v1/auth/signup && curl -fsS -o /dev/null http://127.0.0.1/"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks: [app]
+
+  frontend:
+    image: ghcr.io/2892862085/swifttally-frontend:${ST_VERSION:-0.2.3-bata}
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+    networks: [app]
+
+volumes:
+  db_data:
+  storage_data:
+
+networks:
+  app:
+    driver: bridge

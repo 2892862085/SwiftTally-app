@@ -55,10 +55,13 @@ const (
 
 // mcpConnection 是通过授权令牌解析出的连接上下文。
 type mcpConnection struct {
-	ID     string
-	UserID string
-	Scopes []string
-	BookID string
+	Allowed []string
+	Write   bool
+	Books   map[string][]string
+	ID      string
+	UserID  string
+	Scopes  []string
+	BookID  string
 }
 
 // authorizeMCP 校验 Bearer 令牌并返回连接上下文。
@@ -75,10 +78,12 @@ func (s *Server) authorizeMCP(r *http.Request) (*mcpConnection, *domain.AppError
 	digest := hashToken(token)
 	var id, userID, state string
 	var expires sql.NullTime
+	var tools []byte
+	var canWrite bool
 	err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT id, user_id, state, expires_at FROM connections
-		  WHERE client_id = ? LIMIT 1`), digest).
-		Scan(&id, &userID, &state, &expires)
+		`SELECT id, user_id, state, expires_at,allowed_tools,can_write FROM connections
+		  WHERE client_id = ? AND EXISTS(SELECT 1 FROM users u WHERE u.id=connections.user_id AND NOT banned AND deleted_at IS NULL) LIMIT 1`), digest).
+		Scan(&id, &userID, &state, &expires, &tools, &canWrite)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, domain.NewError(domain.CodeSessionExpired, "访问令牌无效")
@@ -91,9 +96,12 @@ func (s *Server) authorizeMCP(r *http.Request) (*mcpConnection, *domain.AppError
 	if expires.Valid && store.Now().After(expires.Time) {
 		return nil, domain.NewError(domain.CodeConsentRevoked, "授权已过期")
 	}
-	conn := &mcpConnection{ID: id, UserID: userID}
+	conn := &mcpConnection{ID: id, UserID: userID, Write: canWrite, Books: map[string][]string{}}
+	if len(tools) > 0 && (json.Unmarshal(tools, &conn.Allowed) != nil || len(conn.Allowed) == 0) {
+		return nil, domain.ErrScopeDenied("未授权工具")
+	}
 	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT book_id, scopes FROM grants WHERE connection_id = ? AND state = 'active'`), id)
+		`SELECT g.book_id,g.scopes FROM grants g JOIN members m ON m.book_id=g.book_id AND m.user_id=? AND m.state='active' JOIN books b ON b.id=g.book_id AND b.state='active' WHERE g.connection_id=? AND g.state='active' AND (g.expires_at IS NULL OR g.expires_at>now())`), userID, id)
 	if err != nil {
 		return nil, domain.NewError(domain.CodeTemporary, "读取授权失败")
 	}
@@ -107,9 +115,13 @@ func (s *Server) authorizeMCP(r *http.Request) (*mcpConnection, *domain.AppError
 		conn.BookID = bookID
 		list := []string{}
 		_ = unmarshalJSONInto(scopes, &list)
+		conn.Books[bookID] = list
 		for _, sc := range list {
 			scopeSet[sc] = true
 		}
+	}
+	if rows.Err() != nil || len(conn.Books) == 0 {
+		return nil, domain.ErrScopeDenied("尚无生效的账本授权")
 	}
 	for sc := range scopeSet {
 		conn.Scopes = append(conn.Scopes, sc)
@@ -125,6 +137,12 @@ func hashToken(token string) string {
 
 // requireScope 校验工具所需授权范围。
 func requireScope(conn *mcpConnection, tool string) *domain.AppError {
+	if tool == "entry_record" && (!conn.Write || !containsString(conn.Allowed, tool)) {
+		return domain.ErrScopeDenied("未授权直接入账")
+	}
+	if conn.Allowed != nil && (!containsString(conn.Allowed, tool) || (!conn.Write && (tool == "entry_prepare" || tool == "entry_record"))) {
+		return domain.ErrScopeDenied("未开启该工具")
+	}
 	need, ok := mcp.ToolScope[tool]
 	if !ok {
 		return domain.NewError(domain.CodeScopeDenied, "未知工具")
@@ -141,12 +159,7 @@ func requireScope(conn *mcpConnection, tool string) *domain.AppError {
 func (s *Server) requireBookScope(r *http.Request, conn *mcpConnection,
 	bookID string) (service.Context, *domain.AppError) {
 
-	var n int
-	if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT COUNT(*) FROM grants
-		  WHERE connection_id = ? AND book_id = ? AND state = 'active'`),
-		conn.ID, bookID).Scan(&n); err != nil || n == 0 {
-		// 不得泄露账本是否存在
+	if _, ok := conn.Books[bookID]; !ok {
 		return service.Context{}, domain.ErrNotVisible("账本不可见")
 	}
 	return s.Ledger.LoadMember(r.Context(), conn.UserID, bookID)
@@ -154,6 +167,11 @@ func (s *Server) requireBookScope(r *http.Request, conn *mcpConnection,
 
 // mcpPost 处理 JSON-RPC 请求。
 func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) {
+	if e := checkOrigin(r); e != nil {
+		writeError(w, r, e)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req jsonRPCRequest
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(&req); err != nil {
@@ -173,7 +191,9 @@ func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) {
 
 	conn, appErr := s.authorizeMCP(r)
 	if appErr != nil {
-		writeRPC(w, jsonRPCResponse{
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeJSON(w, appErr.HTTPStatus(), jsonRPCResponse{
 			JSONRPC: "2.0", ID: req.ID,
 			Error: &jsonRPCError{Code: rpcInvalidRequest, Message: appErr.Message, Data: appErr.Code},
 		})
@@ -181,16 +201,24 @@ func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch req.Method {
+	case "ping":
+		writeRPC(w, jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: result{}})
 	case "initialize":
+		var init struct{ ProtocolVersion string }
+		_ = json.Unmarshal(req.Params, &init)
+		version := mcp.ProtocolVersion
+		if init.ProtocolVersion == "2025-06-18" || init.ProtocolVersion == "2025-03-26" {
+			version = init.ProtocolVersion
+		}
 		writeRPC(w, jsonRPCResponse{
 			JSONRPC: "2.0", ID: req.ID,
 			Result: map[string]any{
-				"protocolVersion": mcp.ProtocolVersion,
+				"protocolVersion": version,
 				"capabilities": map[string]any{
 					"tools": map[string]any{"listChanged": false},
 				},
 				"serverInfo": map[string]any{
-					"name": "swifttally", "version": "1.0.0",
+					"name": "swifttally", "version": "0.2.3-bata",
 				},
 			},
 		})
@@ -198,11 +226,21 @@ func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) {
 		// 通知无响应体
 		w.WriteHeader(http.StatusAccepted)
 	case "tools/list":
+		tools := []mcp.Tool{}
+		for _, tool := range mcp.Tools() {
+			if requireScope(conn, tool.Name) == nil {
+				tools = append(tools, tool)
+			}
+		}
 		writeRPC(w, jsonRPCResponse{
 			JSONRPC: "2.0", ID: req.ID,
-			Result: map[string]any{"tools": mcp.Tools()},
+			Result: map[string]any{"tools": tools},
 		})
 	case "tools/call":
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			writeRPC(w, jsonRPCResponse{Error: &jsonRPCError{Code: rpcInvalidRequest, Message: "工具调用必须带请求编号"}})
+			return
+		}
 		s.mcpCall(w, r, conn, req)
 	default:
 		writeRPC(w, jsonRPCResponse{
@@ -215,7 +253,7 @@ func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) {
 // mcpGet 用于探测端点。SSE 未启用，直接返回 405。
 func (s *Server) mcpGet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Allow", "POST")
-	writeError(w, r, domain.NewError(domain.CodeMalformed, "MCP 端点只接受 POST"))
+	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 // writeRPC 输出 JSON-RPC 响应。
@@ -260,10 +298,7 @@ func (s *Server) mcpCall(w http.ResponseWriter, r *http.Request, conn *mcpConnec
 
 	result, appErr := s.runTool(r, conn, params.Name, params.Arguments)
 	if appErr != nil {
-		writeRPC(w, jsonRPCResponse{
-			JSONRPC: "2.0", ID: req.ID,
-			Error: &jsonRPCError{Code: rpcInternalError, Message: appErr.Message, Data: appErr.Code},
-		})
+		writeRPC(w, jsonRPCResponse{ID: req.ID, Result: map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": appErr.Message}}}})
 		return
 	}
 	writeRPC(w, jsonRPCResponse{
@@ -282,7 +317,16 @@ func (s *Server) mcpCall(w http.ResponseWriter, r *http.Request, conn *mcpConnec
 func (s *Server) runTool(r *http.Request, conn *mcpConnection, name string,
 	raw json.RawMessage) (any, *domain.AppError) {
 
+	var fields map[string]json.RawMessage
+	if name != "books_list" {
+		var book string
+		if json.Unmarshal(raw, &fields) != nil || json.Unmarshal(fields["book_id"], &book) != nil || !containsString(conn.Books[book], mcp.ToolScope[name]) {
+			return nil, domain.ErrScopeDenied("工具未获此账本授权")
+		}
+	}
 	switch name {
+	case "entry_record":
+		return s.recordEntry(r, conn, raw)
 	case "books_list":
 		return s.toolBooksList(r, conn)
 	case "entry_options":
@@ -325,8 +369,8 @@ func (s *Server) toolBooksList(r *http.Request, conn *mcpConnection) (any, *doma
 	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
 		`SELECT b.id, b.name, b.currency, b.timezone FROM books b
 		   JOIN grants g ON g.book_id = b.id AND g.connection_id = ? AND g.state = 'active'
-		  WHERE b.archived_at IS NULL
-		  ORDER BY b.created_at ASC LIMIT 500`), conn.ID)
+		  JOIN members m ON m.book_id=b.id AND m.user_id=? AND m.state='active' WHERE b.state='active' AND (g.expires_at IS NULL OR g.expires_at>now())
+		  ORDER BY b.created_at ASC LIMIT 500`), conn.ID, conn.UserID)
 	if err != nil {
 		return nil, domain.NewError(domain.CodeTemporary, "读取账本失败")
 	}
@@ -336,6 +380,9 @@ func (s *Server) toolBooksList(r *http.Request, conn *mcpConnection) (any, *doma
 		var id, name, currency, tz string
 		if err := rows.Scan(&id, &name, &currency, &tz); err != nil {
 			return nil, domain.NewError(domain.CodeTemporary, "读取账本失败")
+		}
+		if !containsString(conn.Books[id], mcp.ToolScope["books_list"]) {
+			continue
 		}
 		books = append(books, map[string]any{
 			"id": id, "alias": name, "currency": currency, "timezone": tz,
@@ -360,14 +407,14 @@ func (s *Server) toolEntryOptions(r *http.Request, conn *mcpConnection,
 	}
 	categories := []map[string]any{}
 	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT id, name FROM categories
+		`SELECT id, name, kind FROM category_catalog
 		  WHERE book_id = ? AND archived_at IS NULL ORDER BY name LIMIT 500`), c.BookID)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
-			var id, name string
-			if err := rows.Scan(&id, &name); err == nil {
-				categories = append(categories, map[string]any{"id": id, "alias": name})
+			var id, name, kind string
+			if err := rows.Scan(&id, &name, &kind); err == nil {
+				categories = append(categories, map[string]any{"id": id, "alias": name, "kind": kind})
 			}
 		}
 	}
@@ -440,7 +487,7 @@ func (s *Server) toolEntriesSearch(r *http.Request, conn *mcpConnection,
 	loc := c.Loc()
 	start := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, loc)
 	end := time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, 1)
-	if end.Sub(start) > 93*24*time.Hour {
+	if !end.After(start) || end.Sub(start) > 93*24*time.Hour {
 		return nil, domain.ErrValidation("日期跨度不得超过 93 天").
 			WithField("to", "RANGE", "跨度超出上限")
 	}
@@ -463,6 +510,10 @@ func (s *Server) toolEntriesSearch(r *http.Request, conn *mcpConnection,
 		query += ` AND e.kind = ?`
 		qargs = append(qargs, args.Kind)
 	}
+	if args.Cursor != "" {
+		query += " AND (rv.occurred_at,e.id)<(SELECT r.occurred_at,x.id FROM entries x JOIN entry_revisions r ON r.entry_id=x.id AND r.revision=x.current_version WHERE x.book_id=? AND x.id=?)"
+		qargs = append(qargs, c.BookID, args.Cursor)
+	}
 	query += ` ORDER BY rv.occurred_at DESC, e.id DESC LIMIT ?`
 	qargs = append(qargs, limit+1)
 
@@ -472,7 +523,6 @@ func (s *Server) toolEntriesSearch(r *http.Request, conn *mcpConnection,
 	}
 	defer rows.Close()
 	items := []map[string]any{}
-	lastID := ""
 	for rows.Next() {
 		var id, kind string
 		var at time.Time
@@ -490,12 +540,11 @@ func (s *Server) toolEntriesSearch(r *http.Request, conn *mcpConnection,
 		}
 		// 隐去原图、备注、商户原文和订单号：这里只返回上述字段
 		items = append(items, m)
-		lastID = id
 	}
 	out := map[string]any{"items": items}
 	if len(items) > limit {
 		out["items"] = items[:limit]
-		out["next_cursor"] = lastID
+		out["next_cursor"] = items[limit-1]["id"]
 	}
 	return out, nil
 }
@@ -536,8 +585,11 @@ func (s *Server) toolSpendingSummary(r *http.Request, conn *mcpConnection,
 	if appErr != nil {
 		return nil, appErr
 	}
+	if !end.After(start) {
+		return nil, invalid("起始日期不能晚于截止日期")
+	}
 	var income int64
-	_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
+	err = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
 		`SELECT COALESCE(SUM(rv.amount_minor), 0) FROM entries e
 		   JOIN entry_revisions rv ON rv.entry_id = e.id AND rv.book_id = e.book_id
 		                          AND rv.revision = e.current_version
@@ -545,20 +597,42 @@ func (s *Server) toolSpendingSummary(r *http.Request, conn *mcpConnection,
 		    AND rv.occurred_at >= ? AND rv.occurred_at < ?`),
 		c.BookID, start.UTC(), end.UTC()).Scan(&income)
 
-	window := 3
-	switch args.Window {
-	case "6":
-		window = 6
-	case "12", "all":
-		window = 12
+	if err != nil {
+		return nil, unavailable()
 	}
-	avg, ok, appErr := s.averageExpense(r, c, end, window)
-	if appErr != nil {
-		return nil, appErr
+	// 用同一批有效月份计算月均和计数。窗口 all 覆盖全部历史。
+	monthEnd := time.Date(end.Year(), end.Month(), 1, 0, 0, 0, 0, loc)
+	floor := ""
+	switch args.Window {
+	case "", "3":
+		floor = monthEnd.AddDate(0, -3, 0).Format("2006-01")
+	case "6":
+		floor = monthEnd.AddDate(0, -6, 0).Format("2006-01")
+	case "12":
+		floor = monthEnd.AddDate(0, -12, 0).Format("2006-01")
+	case "all":
+	default:
+		return nil, invalid("不支持的月均窗口")
+	}
+	var sum, included int64
+	err = s.DB.QueryRowContext(r.Context(), `WITH totals AS (
+ SELECT to_char(rv.occurred_at AT TIME ZONE $2,'YYYY-MM') AS m,
+ SUM(CASE WHEN e.kind='expense' THEN rv.amount_minor ELSE -rv.amount_minor END) AS net
+ FROM entries e JOIN entry_revisions rv ON rv.entry_id=e.id AND rv.book_id=e.book_id AND rv.revision=e.current_version
+ WHERE e.book_id=$1 AND e.status='posted' AND e.kind IN ('expense','refund','reimbursement') AND rv.occurred_at<$3 GROUP BY 1
+ ), coverage AS (SELECT month AS m,coverage FROM month_stats WHERE book_id=$1 AND owner_scope='')
+ SELECT COALESCE(sum(net),0),count(*) FROM totals FULL JOIN coverage USING(m)
+ WHERE m>=$4 AND m<$5 AND coverage.coverage IS DISTINCT FROM 'missing'
+ AND (net<>0 OR coverage.coverage IN ('confirmed_zero','complete'))`, c.BookID, c.Timezone, monthEnd.UTC(), floor, monthEnd.Format("2006-01")).Scan(&sum, &included)
+	if err != nil {
+		return nil, unavailable()
 	}
 
 	// 分组
 	groupBy := args.GroupBy
+	if groupBy != "" && groupBy != "category" && groupBy != "day" && groupBy != "month" {
+		return nil, invalid("不支持该分组方式")
+	}
 	if groupBy == "" {
 		groupBy = "category"
 	}
@@ -610,26 +684,29 @@ func (s *Server) toolSpendingSummary(r *http.Request, conn *mcpConnection,
 		grows, err = s.DB.QueryContext(r.Context(), s.DB.Rebind(groupQuery),
 			c.Timezone, c.BookID, start.UTC(), end.UTC())
 	}
-	if err == nil {
-		defer grows.Close()
-		for grows.Next() {
-			var k string
-			var amount int64
-			if err := grows.Scan(&k, &amount); err == nil {
-				changes = append(changes, map[string]any{"key": k, "amount_minor": amount})
-			}
-		}
+	if err != nil {
+		return nil, unavailable()
 	}
-
+	defer grows.Close()
+	for grows.Next() {
+		var key string
+		var amount int64
+		if grows.Scan(&key, &amount) != nil {
+			return nil, unavailable()
+		}
+		changes = append(changes, result{"key": key, "amount_minor": amount})
+	}
+	if grows.Err() != nil {
+		return nil, unavailable()
+	}
 	out := map[string]any{
 		"net_expense_minor": net,
 		"income_minor":      income,
-		"included_count":    int64(0),
+		"included_count":    included,
 		"changes":           changes,
 	}
-	if ok {
-		out["average_minor"] = avg
-		out["included_count"] = int64(len(s.sourceMonths(r, c, end, window)))
+	if included > 0 {
+		out["average_minor"] = domain.RoundHalfUpDiv(sum, included)
 	}
 	return out, nil
 }
@@ -655,7 +732,7 @@ func (s *Server) toolBudgetStatus(r *http.Request, conn *mcpConnection,
 	}
 	var limitMinor int64
 	err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT limit_minor FROM budgets WHERE book_id = ? AND month = ?`),
+		`SELECT limit_minor FROM budgets WHERE book_id = ? AND period_month = ?`),
 		c.BookID, args.Month).Scan(&limitMinor)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, domain.NewError(domain.CodeTemporary, "读取预算失败")
@@ -669,21 +746,22 @@ func (s *Server) toolBudgetStatus(r *http.Request, conn *mcpConnection,
 	if appErr != nil {
 		return nil, appErr
 	}
-	// 预算内待付：未清期次与待缴实例
-	pending, appErr := s.fixedMustPay(r, c, start)
-	if appErr != nil {
-		return nil, appErr
+	var pending int64
+	err = s.DB.QueryRowContext(r.Context(), "SELECT COALESCE(SUM(remaining_minor),0) FROM occurrences WHERE book_id=$1 AND due_date >= $2 AND due_date < $3 AND state IN ('pending','partial')", c.BookID, start, end).Scan(&pending)
+	if err != nil {
+		return nil, unavailable()
 	}
-	// 每日可用：剩余 / 当月剩余天数
 	now := store.Now().In(loc)
-	daysLeft := int64(end.Day() - now.Day())
-	if daysLeft < 1 {
-		daysLeft = 1
+	daysLeft := int64(start.AddDate(0, 1, -1).Day())
+	if !now.Before(end) {
+		daysLeft = 0
+	} else if !now.Before(start) {
+		daysLeft -= int64(now.Day() - 1)
 	}
-	remaining := limitMinor - net
-	daily := domain.RoundHalfUpDiv(remaining, daysLeft)
-	if daily < 0 {
-		daily = 0
+	remaining := limitMinor - net - pending
+	var daily int64
+	if daysLeft > 0 && remaining > 0 {
+		daily = remaining / daysLeft
 	}
 	gap := int64(0)
 	if remaining < 0 {
@@ -713,9 +791,12 @@ func (s *Server) toolGoalsList(r *http.Request, conn *mcpConnection,
 		return nil, appErr
 	}
 	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT id, name, target_minor FROM goals
-		  WHERE book_id = ? AND state IN ('active', 'reached', 'using')
-		  ORDER BY priority DESC, created_at DESC LIMIT 500`), c.BookID)
+		`SELECT g.id,g.name,g.target_minor,CASE WHEN ? THEN
+ (SELECT coalesce(sum(pledge_minor),0) FROM goal_members WHERE book_id=g.book_id AND goal_id=g.id AND published)
+ ELSE (SELECT coalesce(sum(CASE WHEN type IN ('reserve','declare') THEN delta_minor ELSE -delta_minor END),0)
+ FROM goal_events WHERE book_id=g.book_id AND goal_id=g.id) END
+ FROM goals g WHERE book_id=? AND state IN ('active','reached','using')
+ ORDER BY priority DESC, created_at DESC LIMIT 500`), c.IsPair(), c.BookID)
 	if err != nil {
 		return nil, domain.NewError(domain.CodeTemporary, "读取目标失败")
 	}
@@ -723,24 +804,9 @@ func (s *Server) toolGoalsList(r *http.Request, conn *mcpConnection,
 	goals := []map[string]any{}
 	for rows.Next() {
 		var id, name string
-		var target int64
-		if err := rows.Scan(&id, &name, &target); err != nil {
+		var target, reserved int64
+		if err := rows.Scan(&id, &name, &target, &reserved); err != nil {
 			return nil, domain.NewError(domain.CodeTemporary, "读取目标失败")
-		}
-		var reserved int64
-		_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT COALESCE(SUM(CASE WHEN type IN ('reserve','declare') THEN delta_minor
-			                          ELSE -delta_minor END), 0)
-			   FROM goal_events WHERE book_id = ? AND goal_id = ?`),
-			c.BookID, id).Scan(&reserved)
-		// 共同场景只用已公开承诺
-		if c.IsPair() {
-			var published int64
-			_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-				`SELECT COALESCE(SUM(pledge_minor), 0) FROM goal_members
-				  WHERE book_id = ? AND goal_id = ? AND published = true`),
-				c.BookID, id).Scan(&published)
-			reserved = published
 		}
 		gap := target - reserved
 		if gap < 0 {
@@ -772,25 +838,32 @@ func (s *Server) toolSavingsSimulate(r *http.Request, conn *mcpConnection,
 	}
 	var target int64
 	if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT target_minor FROM goals WHERE book_id = ? AND id = ?`),
+		`SELECT target_minor FROM goals WHERE book_id = ? AND id = ? AND state IN ('active','reached','using')`),
 		c.BookID, args.GoalID).Scan(&target); err != nil {
 		return nil, domain.ErrNotVisible("目标不存在")
 	}
 	if args.TargetMinor != nil {
+		if domain.ValidatePositiveAmount(*args.TargetMinor) != nil {
+			return nil, invalid("目标金额无效")
+		}
 		target = *args.TargetMinor
 	}
 	var reserved int64
+	var loadErr error
 	if c.IsPair() {
-		_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
+		loadErr = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
 			`SELECT COALESCE(SUM(pledge_minor), 0) FROM goal_members
 			  WHERE book_id = ? AND goal_id = ? AND published = true`),
 			c.BookID, args.GoalID).Scan(&reserved)
 	} else {
-		_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
+		loadErr = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
 			`SELECT COALESCE(SUM(CASE WHEN type IN ('reserve','declare') THEN delta_minor
 			                          ELSE -delta_minor END), 0)
 			   FROM goal_events WHERE book_id = ? AND goal_id = ?`),
 			c.BookID, args.GoalID).Scan(&reserved)
+	}
+	if loadErr != nil {
+		return nil, unavailable()
 	}
 	gap := target - reserved
 	if gap < 0 {
@@ -900,7 +973,7 @@ func (s *Server) toolEntryPrepare(r *http.Request, conn *mcpConnection,
 		return nil, domain.ErrValidation("kind 须为 expense 或 income").
 			WithField("kind", "ENUM", "kind 取值不合法")
 	}
-	if args.AmountMinor < 1 {
+	if domain.ValidatePositiveAmount(args.AmountMinor) != nil {
 		return nil, domain.ErrValidation("amount_minor 必须为正").
 			WithField("amount_minor", "POSITIVE", "金额必须为正")
 	}
@@ -913,24 +986,27 @@ func (s *Server) toolEntryPrepare(r *http.Request, conn *mcpConnection,
 			WithField("occurred_at", "FORMAT", "时间格式错误")
 	}
 
-	// 复用 request_id 不能改变内容
-	digest := payloadDigest("MCP", "entry_prepare", args.RequestID, raw)
-	var existingID, existingDigest string
-	err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT id, request_key FROM drafts
-		  WHERE book_id = ? AND owner_id = ? AND client_id = ? AND request_key = ?
-		  LIMIT 1`), c.BookID, conn.UserID, conn.ID, args.RequestID).
-		Scan(&existingID, &existingDigest)
-	if err == nil && existingID != "" {
-		if existingDigest != digest {
-			return nil, domain.NewError(domain.CodeKeyReused,
-				"同一 request_id 不能改变内容").
-				WithField("request_id", "KEY_REUSED", "请求键已被不同内容占用")
-		}
-		// 重放原草稿
-		return s.draftPrepareResult(r, c, existingID, args.SelfShareMinor, args.AmountMinor)
+	if args.CategoryID != "" && args.NewCategory != nil {
+		return nil, invalid("请仅提供一种分类")
 	}
-
+	if args.NewCategory != nil && !validName(strings.TrimSpace(args.NewCategory.Name)) {
+		return nil, invalid("新分类名称无效")
+	}
+	if args.CategoryID != "" {
+		var ok bool
+		if err := s.DB.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM category_catalog WHERE book_id=$1 AND id=$2 AND kind=$3 AND archived_at IS NULL)", c.BookID, args.CategoryID, args.Kind).Scan(&ok); err != nil || !ok {
+			return nil, invalid("分类不存在或方向不符")
+		}
+	}
+	if args.AccountID != "" {
+		var ok bool
+		if err := s.DB.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM accounts WHERE book_id=$1 AND id=$2 AND archived_at IS NULL)", c.BookID, args.AccountID).Scan(&ok); err != nil || !ok {
+			return nil, invalid("账户不可用")
+		}
+	}
+	// 复用 request_id 不能改变内容
+	digest := payloadDigest("MCP", "entry_prepare", args.RequestID, []byte(jsonText(args)))
+	var existingDigest string
 	// 个人收支需账户，情侣支出用 payer 与 split
 	missing := []string{}
 	if c.IsPersonal() {
@@ -970,6 +1046,9 @@ func (s *Server) toolEntryPrepare(r *http.Request, conn *mcpConnection,
 	receivable := int64(0)
 	splits := []map[string]any{}
 	if c.IsPair() {
+		if (args.Payer != "self" && args.Payer != "partner") || (args.Split != "equal" && args.Split != "custom") {
+			return nil, invalid("付款人或分摊方式有误")
+		}
 		if args.Split == "equal" {
 			// 两人均分，尾差优先付款人
 			parts := domain.SplitEqual(args.AmountMinor, []int64{1, 1}, 0)
@@ -987,14 +1066,24 @@ func (s *Server) toolEntryPrepare(r *http.Request, conn *mcpConnection,
 			}
 			selfShare = *args.SelfShareMinor
 			receivable = args.AmountMinor - selfShare
-			if receivable < 0 {
+			if selfShare < 0 || receivable < 0 {
 				return nil, domain.ErrValidation("self_share_minor 超出总额").
 					WithField("self_share_minor", "OUT_OF_RANGE", "自担金额超过总额")
 			}
 		}
-		splits = append(splits, map[string]any{
-			"member_id": c.MemberID, "paid_minor": args.AmountMinor, "share_minor": selfShare,
-		})
+		var partner string
+		if err := s.DB.QueryRowContext(r.Context(), "SELECT id FROM members WHERE book_id=$1 AND id<>$2 AND state='active'", c.BookID, c.MemberID).Scan(&partner); err != nil {
+			return nil, invalid("尚未完成配对")
+		}
+		paid := args.AmountMinor
+		if args.Payer == "partner" {
+			paid = 0
+			receivable = 0
+		}
+		splits = []map[string]any{
+			{"member_id": c.MemberID, "paid_minor": paid, "share_minor": selfShare},
+			{"member_id": partner, "paid_minor": args.AmountMinor - paid, "share_minor": args.AmountMinor - selfShare},
+		}
 	} else {
 		selfShare = args.AmountMinor
 	}
@@ -1024,13 +1113,16 @@ func (s *Server) toolEntryPrepare(r *http.Request, conn *mcpConnection,
 	expires := store.Now().Add(mcpDraftTTL)
 	if _, err := s.DB.ExecContext(r.Context(), s.DB.Rebind(
 		`INSERT INTO drafts (id, book_id, owner_id, client_id, origin, input, warnings,
-		                     state, missing, request_key, expires_at, version, created_at)
-		 VALUES (?, ?, ?, ?, 'mcp', ?, '[]', 'pending_review', '[]', ?, ?, 1, ?)`),
+		                     state, missing, request_key,payload_digest, expires_at, version, created_at)
+		 VALUES (?, ?, ?, ?, 'mcp', ?, '[]', 'pending_review', '[]', ?, ?, ?, 1, ?) ON CONFLICT DO NOTHING`),
 		draftID, c.BookID, conn.UserID, conn.ID, marshalJSONString(data),
-		digest, expires, store.Now()); err != nil {
+		args.RequestID, digest, expires, store.Now()); err != nil {
 		return nil, domain.NewError(domain.CodeTemporary, "创建草稿失败")
 	}
-	out, appErr := s.draftPrepareResult(r, c, draftID, &selfShare, args.AmountMinor)
+	if err := s.DB.QueryRowContext(r.Context(), "SELECT id,payload_digest FROM drafts WHERE client_id=$1 AND book_id=$2 AND request_key=$3", conn.ID, c.BookID, args.RequestID).Scan(&draftID, &existingDigest); err != nil || existingDigest != digest {
+		return nil, domain.NewError(domain.CodeKeyReused, "请求内容不一致")
+	}
+	out, appErr := s.draftPrepareResult(r, c, draftID, selfShare)
 	if appErr != nil {
 		return nil, appErr
 	}
@@ -1040,7 +1132,7 @@ func (s *Server) toolEntryPrepare(r *http.Request, conn *mcpConnection,
 
 // draftPrepareResult 装配 entry_prepare 的返回。
 func (s *Server) draftPrepareResult(r *http.Request, c service.Context, draftID string,
-	selfShare *int64, amount int64) (any, *domain.AppError) {
+	selfShare int64) (any, *domain.AppError) {
 
 	var expires time.Time
 	if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
@@ -1051,13 +1143,11 @@ func (s *Server) draftPrepareResult(r *http.Request, c service.Context, draftID 
 	out := map[string]any{
 		"draft_id":    draftID,
 		"status":      "pending_review",
-		"review_path": "/b/" + c.BookID + "/review/" + draftID,
+		"review_path": "/b/" + c.BookKind + "/assistant",
 		"expires_at":  store.FormatTime(expires),
 		"warnings":    []string{},
 	}
-	if selfShare != nil {
-		out["self_share_minor"] = *selfShare
-	}
+	out["self_share_minor"] = selfShare
 	return out, nil
 }
 

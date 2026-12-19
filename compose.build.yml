@@ -1,0 +1,11 @@
+# 源码构建，使用与发布版相同的镜像名称。
+services:
+  backend:
+    build: ./backend
+    pull_policy: build
+  frontend:
+    build:
+      context: .
+      args:
+        SWIFTTALLY_API: http://backend:80
+    pull_policy: build

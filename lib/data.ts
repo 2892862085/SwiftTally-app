@@ -12,7 +12,9 @@ export function emptyBook(name: string, shared = false): Book {
   return {
     name,
     shared,
-    accounts: shared ? [] : [{ name: '日常钱包', kind: '第三方余额', opening: null }],
+    accounts: shared
+      ? []
+      : ['日常钱包', '支付宝', '微信支付'].map((name) => ({ name, kind: '第三方余额', opening: null })),
     entries: [],
     rules: [],
     budgets: {},

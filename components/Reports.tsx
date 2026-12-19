@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ArrowRight, CaretRight } from '@phosphor-icons/react'
+import { ArrowRight, CaretRight, WechatLogo } from '@phosphor-icons/react'
 import {
   active,
   anchor,
@@ -8,7 +8,6 @@ import {
   cost,
   dayLabel,
   days,
-  expenseCats,
   free,
   monthOf,
   monthShift,
@@ -21,11 +20,30 @@ import {
   type Account,
   type Bill,
 } from '@/lib/ledger'
+import { categoryNames } from './CategoryIcon'
 import { DateField } from './Calendar'
 import { useApp } from './context'
 import { Add, Bar, Empty, Field, Form, Info, Mark, Modal, More } from './UI'
 import * as api from '@/lib/api'
 import { accountClassOf, toApiTime } from '@/lib/remote'
+
+function AccountMark({ name, kind }: Account) {
+  if (kind !== '第三方余额') return <Mark name={kind} />
+  if (name === '支付宝')
+    return (
+      <span className="mark sky text-[22px] font-bold" aria-hidden="true">
+        支
+      </span>
+    )
+  if (name === '微信支付')
+    return (
+      <span className="mark" aria-hidden="true">
+        <WechatLogo size={26} weight="fill" />
+      </span>
+    )
+  return <Mark name="钱包" />
+}
+
 export function Accounts() {
   const { book, open, go, money, now } = useApp()
   if (book.shared)
@@ -57,7 +75,7 @@ export function Accounts() {
         return (
           <div key={a.name}>
             <div className="between gap-3">
-              <Mark name={a.kind === '第三方余额' ? '钱包' : a.kind} />
+              <AccountMark {...a} />
               <div className="grow">
                 <h3>{a.name}</h3>
                 <small>{a.kind}</small>
@@ -109,13 +127,18 @@ export function AccountEditor({ account: a }: { account?: Account }) {
           if (a && value === null) throw Error('请填入截止时间的实际余额')
 
           if (a) {
-            // 对账：adjust 由服务端按实际余额倒推基准，不计消费
+            const firstBalance = a.opening === null && accountClassOf(a.kind).class === 'ordinary'
             const ok = await act(
               () =>
                 api.accounts.reconcile(
                   index.bookId,
                   index.accountId[a.name],
-                  { mode: 'adjust', actual_minor: value!, at: toApiTime(cut), reason: '余额对账' },
+                  {
+                    mode: firstBalance ? 'baseline' : 'adjust',
+                    actual_minor: value!,
+                    at: toApiTime(cut),
+                    reason: firstBalance ? '补录余额' : '余额对账',
+                  },
                   index.accountVersion[a.name] ?? 1,
                 ),
               '已更新余额基准',
@@ -281,7 +304,8 @@ export function BudgetEditor() {
         onSave={async (data) => {
           const total = cents(String(data.get('total')))
           const limits: Record<string, number> = {}
-          for (const c of expenseCats) if (data.get(c)) limits[c] = cents(String(data.get(c)), true)
+          for (const c of categoryNames(index.categories))
+            if (data.get(c)) limits[c] = cents(String(data.get(c)), true)
           const over = sum(Object.values(limits), (v) => v) - total
           if (over > 0) throw Error('分类限额合计超过总额 ' + money(over))
 
@@ -313,7 +337,7 @@ export function BudgetEditor() {
             <input inputMode="decimal" name="total" defaultValue={budget ? raw(budget.total) : ''} required />
           </Field>
           <div className="grid grid-cols-2 gap-3 mt-3">
-            {expenseCats.map((c) => (
+            {categoryNames(index.categories).map((c) => (
               <Field key={c} title={c}>
                 <input
                   name={c}
@@ -365,8 +389,13 @@ export function RuleEditor() {
           <input name="amount" required inputMode="decimal" />
         </Field>
         <Field title="分类">
-          <select name="category" defaultValue="居住">
-            {expenseCats.map((v) => (
+          <select
+            name="category"
+            defaultValue={
+              categoryNames(index.categories).includes('居住') ? '居住' : categoryNames(index.categories)[0]
+            }
+          >
+            {categoryNames(index.categories).map((v) => (
               <option key={v}>{v}</option>
             ))}
           </select>

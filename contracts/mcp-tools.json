@@ -2,72 +2,166 @@
   "endpoint": "/mcp",
   "protocolVersion": "2025-11-25",
   "scopes": {
+    "entry_record": "entries:write",
     "books_list": "books:read",
-    "entry_options": "drafts:write",
+    "entry_options": "options:read",
     "entries_search": "entries:read",
     "spending_summary": "reports:read",
     "budget_status": "reports:read",
     "goals_list": "goals:read",
     "savings_simulate": "plans:simulate",
     "entry_prepare": "drafts:write",
-    "draft_status": "drafts:write"
+    "draft_status": "drafts:read"
   },
   "tools": [
+    {
+      "name": "entry_record",
+      "title": "直接记账",
+      "description": "仅在用户明确要求时，将一笔个人本收入或支出直接入账。金额单位为分，重试用同一 request_id。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "amount_minor": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "book_id": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "category_id": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "currency": {
+            "const": "CNY",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "income",
+              "expense"
+            ],
+            "type": "string"
+          },
+          "merchant": {
+            "maxLength": 48,
+            "minLength": 1,
+            "type": "string"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "request_id": {
+            "maxLength": 96,
+            "minLength": 8,
+            "type": "string"
+          }
+        },
+        "required": [
+          "book_id",
+          "request_id",
+          "kind",
+          "currency",
+          "amount_minor",
+          "occurred_at",
+          "account_id",
+          "category_id"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "entry_id": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry_id",
+          "status"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
     {
       "name": "books_list",
       "title": "查看获授权账本",
       "description": "仅列连接有权访问的账本别名、ID、币种和时区。",
       "inputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {},
-        "additionalProperties": false
+        "type": "object"
       },
       "outputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
           "books": {
-            "type": "array",
             "items": {
-              "type": "object",
+              "additionalProperties": false,
               "properties": {
-                "id": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 96,
-                  "pattern": "^[A-Za-z0-9_-]+$"
-                },
                 "alias": {
-                  "type": "string",
+                  "maxLength": 48,
                   "minLength": 1,
-                  "maxLength": 48
+                  "type": "string"
                 },
                 "currency": {
-                  "type": "string",
                   "enum": [
                     "CNY"
-                  ]
+                  ],
+                  "type": "string"
+                },
+                "id": {
+                  "maxLength": 96,
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9_-]+$",
+                  "type": "string"
                 },
                 "timezone": {
-                  "type": "string",
+                  "maxLength": 128,
                   "minLength": 1,
-                  "maxLength": 128
+                  "type": "string"
                 }
               },
-              "additionalProperties": false,
               "required": [
                 "id",
                 "alias",
                 "currency",
                 "timezone"
-              ]
+              ],
+              "type": "object"
             },
-            "maxItems": 500
+            "maxItems": 500,
+            "type": "array"
           }
         },
-        "additionalProperties": false,
         "required": [
           "books"
-        ]
+        ],
+        "type": "object"
       },
       "annotations": {
         "readOnlyHint": true
@@ -78,105 +172,113 @@
       "title": "查询草稿候选项",
       "description": "返回分类、脱敏账户和成员别名。共同本账户列表为空，始终不含余额。",
       "inputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
           "book_id": {
-            "type": "string",
-            "minLength": 1,
             "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
           }
         },
-        "additionalProperties": false,
         "required": [
           "book_id"
-        ]
+        ],
+        "type": "object"
       },
       "outputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "categories": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 96,
-                  "pattern": "^[A-Za-z0-9_-]+$"
-                },
-                "alias": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 48
-                }
-              },
-              "additionalProperties": false,
-              "required": [
-                "id",
-                "alias"
-              ]
-            },
-            "maxItems": 500
-          },
           "accounts": {
-            "type": "array",
             "items": {
-              "type": "object",
+              "additionalProperties": false,
               "properties": {
-                "id": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 96,
-                  "pattern": "^[A-Za-z0-9_-]+$"
-                },
                 "alias": {
-                  "type": "string",
+                  "maxLength": 48,
                   "minLength": 1,
-                  "maxLength": 48
+                  "type": "string"
+                },
+                "id": {
+                  "maxLength": 96,
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9_-]+$",
+                  "type": "string"
                 }
               },
-              "additionalProperties": false,
               "required": [
                 "id",
                 "alias"
-              ]
+              ],
+              "type": "object"
             },
-            "maxItems": 500
+            "maxItems": 500,
+            "type": "array"
+          },
+          "categories": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "alias": {
+                  "maxLength": 48,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "id": {
+                  "maxLength": 96,
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9_-]+$",
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "expense",
+                    "income"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "alias",
+                "kind"
+              ],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "type": "array"
           },
           "members": {
-            "type": "array",
             "items": {
-              "type": "object",
+              "additionalProperties": false,
               "properties": {
-                "id": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 96,
-                  "pattern": "^[A-Za-z0-9_-]+$"
-                },
                 "alias": {
-                  "type": "string",
+                  "maxLength": 48,
                   "minLength": 1,
-                  "maxLength": 48
+                  "type": "string"
+                },
+                "id": {
+                  "maxLength": 96,
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9_-]+$",
+                  "type": "string"
                 }
               },
-              "additionalProperties": false,
               "required": [
                 "id",
                 "alias"
-              ]
+              ],
+              "type": "object"
             },
-            "maxItems": 500
+            "maxItems": 500,
+            "type": "array"
           }
         },
-        "additionalProperties": false,
         "required": [
           "categories",
           "accounts",
           "members"
-        ]
+        ],
+        "type": "object"
       },
       "annotations": {
         "readOnlyHint": true
@@ -187,106 +289,106 @@
       "title": "按条件查询明细",
       "description": "日期跨度不超过 93 天，每页最多 50 条。隐去原图、备注、商户原文和订单号。",
       "inputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
           "book_id": {
-            "type": "string",
-            "minLength": 1,
             "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
-          },
-          "from": {
-            "type": "string",
-            "format": "date"
-          },
-          "to": {
-            "type": "string",
-            "format": "date"
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
           },
           "category_id": {
-            "type": "string",
-            "minLength": 1,
             "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
-          },
-          "kind": {
-            "type": "string",
             "minLength": 1,
-            "maxLength": 128
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
           },
           "cursor": {
-            "type": "string",
+            "maxLength": 512,
             "minLength": 1,
-            "maxLength": 512
+            "type": "string"
+          },
+          "from": {
+            "format": "date",
+            "type": "string"
+          },
+          "kind": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
           },
           "limit": {
-            "type": "integer",
+            "maximum": 50,
             "minimum": 1,
-            "maximum": 50
+            "type": "integer"
+          },
+          "to": {
+            "format": "date",
+            "type": "string"
           }
         },
-        "additionalProperties": false,
         "required": [
           "book_id",
           "from",
           "to"
-        ]
+        ],
+        "type": "object"
       },
       "outputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
           "items": {
-            "type": "array",
             "items": {
-              "type": "object",
+              "additionalProperties": false,
               "properties": {
-                "id": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 96,
-                  "pattern": "^[A-Za-z0-9_-]+$"
-                },
-                "occurred_at": {
-                  "type": "string",
-                  "format": "date-time"
-                },
-                "kind": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 128
-                },
                 "amount_minor": {
-                  "type": "integer",
+                  "maximum": 9007199254740991,
                   "minimum": 1,
-                  "maximum": 9007199254740991
+                  "type": "integer"
                 },
                 "category_id": {
-                  "type": "string",
-                  "minLength": 1,
                   "maxLength": 96,
-                  "pattern": "^[A-Za-z0-9_-]+$"
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9_-]+$",
+                  "type": "string"
+                },
+                "id": {
+                  "maxLength": 96,
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9_-]+$",
+                  "type": "string"
+                },
+                "kind": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "occurred_at": {
+                  "format": "date-time",
+                  "type": "string"
                 }
               },
-              "additionalProperties": false,
               "required": [
                 "id",
                 "occurred_at",
                 "kind",
                 "amount_minor"
-              ]
+              ],
+              "type": "object"
             },
-            "maxItems": 50
+            "maxItems": 50,
+            "type": "array"
           },
           "next_cursor": {
-            "type": "string",
+            "maxLength": 512,
             "minLength": 1,
-            "maxLength": 512
+            "type": "string"
           }
         },
-        "additionalProperties": false,
         "required": [
           "items"
-        ]
+        ],
+        "type": "object"
       },
       "annotations": {
         "readOnlyHint": true
@@ -295,133 +397,109 @@
     {
       "name": "spending_summary",
       "title": "分析消费和月均",
-      "description": "返回汇总与报告引用。月均按结束日前完整自然月计算，不返回债务明细。",
+      "description": "返回收支汇总和分组净消费。月均按结束日前完整自然月计算，不返回债务明细。",
       "inputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
           "book_id": {
-            "type": "string",
-            "minLength": 1,
             "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
           },
           "from": {
-            "type": "string",
-            "format": "date"
-          },
-          "to": {
-            "type": "string",
-            "format": "date"
+            "format": "date",
+            "type": "string"
           },
           "group_by": {
-            "type": "string",
             "enum": [
               "category",
               "day",
               "month"
-            ]
+            ],
+            "type": "string"
+          },
+          "to": {
+            "format": "date",
+            "type": "string"
           },
           "window": {
-            "type": "string",
             "enum": [
               "3",
               "6",
               "12",
               "all"
-            ]
+            ],
+            "type": "string"
           }
         },
-        "additionalProperties": false,
         "required": [
           "book_id",
           "from",
           "to"
-        ]
+        ],
+        "type": "object"
       },
       "outputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "net_expense_minor": {
-            "type": "integer",
-            "minimum": -9007199254740991,
-            "maximum": 9007199254740991
-          },
-          "income_minor": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
           "average_minor": {
-            "type": "integer",
+            "maximum": 9007199254740991,
             "minimum": -9007199254740991,
-            "maximum": 9007199254740991
+            "type": "integer"
           },
-          "included_count": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
-          "change_minor": {
-            "type": "integer",
-            "minimum": -9007199254740991,
-            "maximum": 9007199254740991
-          },
-          "groups": {
-            "type": "array",
+          "changes": {
             "items": {
-              "type": "object",
+              "additionalProperties": false,
               "properties": {
+                "amount_minor": {
+                  "maximum": 9007199254740991,
+                  "minimum": -9007199254740991,
+                  "type": "integer"
+                },
                 "key": {
-                  "type": "string",
+                  "maxLength": 128,
                   "minLength": 1,
-                  "maxLength": 128
-                },
-                "label": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 128
-                },
-                "expense_minor": {
-                  "type": "integer",
-                  "minimum": -9007199254740991,
-                  "maximum": 9007199254740991
-                },
-                "count": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "previous_minor": {
-                  "type": "integer",
-                  "minimum": -9007199254740991,
-                  "maximum": 9007199254740991
+                  "type": "string"
                 }
               },
-              "additionalProperties": false,
               "required": [
                 "key",
-                "label",
-                "expense_minor",
-                "count"
-              ]
+                "amount_minor"
+              ],
+              "type": "object"
             },
-            "maxItems": 500
+            "maxItems": 500,
+            "type": "array"
+          },
+          "included_count": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "income_minor": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "net_expense_minor": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
           },
           "report_id": {
-            "type": "string",
-            "minLength": 1,
             "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
+            "minLength": 1,
+            "type": "string"
           }
         },
-        "additionalProperties": false,
         "required": [
           "net_expense_minor",
           "income_minor",
           "included_count",
-          "groups",
-          "report_id"
-        ]
+          "changes"
+        ],
+        "type": "object"
       },
       "annotations": {
         "readOnlyHint": true
@@ -432,64 +510,63 @@
       "title": "查询月度预算",
       "description": "只返回预算与预算内待付，隐藏私人账户余额。",
       "inputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
           "book_id": {
-            "type": "string",
-            "minLength": 1,
             "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
           },
           "month": {
-            "type": "string",
-            "minLength": 1,
             "maxLength": 7,
-            "pattern": "^\\d{4}-(0[1-9]|1[0-2])$"
+            "minLength": 1,
+            "pattern": "^\\d{4}-(0[1-9]|1[0-2])$",
+            "type": "string"
           }
         },
-        "additionalProperties": false,
         "required": [
           "book_id",
           "month"
-        ]
+        ],
+        "type": "object"
       },
       "outputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "limit_minor": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
-          "remaining_minor": {
-            "type": "integer",
-            "minimum": -9007199254740991,
-            "maximum": 9007199254740991
-          },
-          "pending_minor": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
           "daily_minor": {
-            "type": "integer",
+            "maximum": 9007199254740991,
             "minimum": 0,
-            "maximum": 9007199254740991
+            "type": "integer"
           },
           "gap_minor": {
-            "type": "integer",
+            "maximum": 9007199254740991,
             "minimum": 0,
-            "maximum": 9007199254740991
+            "type": "integer"
+          },
+          "limit_minor": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pending_minor": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remaining_minor": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
           }
         },
-        "additionalProperties": false,
         "required": [
           "limit_minor",
           "remaining_minor",
           "pending_minor",
-          "daily_minor",
-          "gap_minor"
-        ]
+          "daily_minor"
+        ],
+        "type": "object"
       },
       "annotations": {
         "readOnlyHint": true
@@ -500,73 +577,65 @@
       "title": "查看可见目标",
       "description": "只展示获授权目标进度和主动公开的承诺。",
       "inputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
           "book_id": {
-            "type": "string",
-            "minLength": 1,
             "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
           }
         },
-        "additionalProperties": false,
         "required": [
           "book_id"
-        ]
+        ],
+        "type": "object"
       },
       "outputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
           "goals": {
-            "type": "array",
             "items": {
-              "type": "object",
+              "additionalProperties": false,
               "properties": {
+                "gap_minor": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "id": {
-                  "type": "string",
-                  "minLength": 1,
                   "maxLength": 96,
-                  "pattern": "^[A-Za-z0-9_-]+$"
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9_-]+$",
+                  "type": "string"
                 },
                 "name": {
-                  "type": "string",
+                  "maxLength": 48,
                   "minLength": 1,
-                  "maxLength": 48
+                  "type": "string"
                 },
                 "reserved_minor": {
-                  "type": "integer",
+                  "maximum": 9007199254740991,
                   "minimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "gap_minor": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "deadline": {
-                  "type": "string",
-                  "format": "date"
-                },
-                "pledged_minor": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
+                  "type": "integer"
                 }
               },
-              "additionalProperties": false,
               "required": [
                 "id",
                 "name",
-                "reserved_minor"
-              ]
+                "reserved_minor",
+                "gap_minor"
+              ],
+              "type": "object"
             },
-            "maxItems": 500
+            "maxItems": 500,
+            "type": "array"
           }
         },
-        "additionalProperties": false,
         "required": [
           "goals"
-        ]
+        ],
+        "type": "object"
       },
       "annotations": {
         "readOnlyHint": true
@@ -577,91 +646,91 @@
       "title": "试算目标",
       "description": "只返回简化试算和缺项，不返回候选写入权限。共同场景只用已公开承诺。",
       "inputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
           "book_id": {
-            "type": "string",
-            "minLength": 1,
             "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
-          },
-          "goal_id": {
-            "type": "string",
             "minLength": 1,
-            "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
-          },
-          "target_minor": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 9007199254740991
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
           },
           "deadline": {
-            "type": "string",
-            "format": "date"
+            "format": "date",
+            "type": "string"
+          },
+          "goal_id": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "target_minor": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
           }
         },
-        "additionalProperties": false,
         "required": [
           "book_id",
           "goal_id"
-        ]
+        ],
+        "type": "object"
       },
       "outputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "scenarios": {
-            "type": "array",
+          "missing": {
             "items": {
-              "type": "object",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 500,
+            "type": "array"
+          },
+          "scenarios": {
+            "items": {
+              "additionalProperties": false,
               "properties": {
                 "mode": {
-                  "type": "string",
                   "enum": [
                     "easy",
                     "on_time",
                     "early"
-                  ]
-                },
-                "suggested_minor": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "shortfall_minor": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
+                  ],
+                  "type": "string"
                 },
                 "reaches_on": {
-                  "type": "string",
-                  "format": "date"
+                  "format": "date",
+                  "type": "string"
+                },
+                "shortfall_minor": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "suggested_minor": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
                 }
               },
-              "additionalProperties": false,
               "required": [
                 "mode",
                 "suggested_minor",
                 "shortfall_minor"
-              ]
+              ],
+              "type": "object"
             },
-            "maxItems": 500
-          },
-          "missing": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "maxItems": 500
+            "maxItems": 500,
+            "type": "array"
           }
         },
-        "additionalProperties": false,
         "required": [
           "scenarios",
           "missing"
-        ]
+        ],
+        "type": "object"
       },
       "annotations": {
         "readOnlyHint": true
@@ -672,123 +741,11 @@
       "title": "起草一笔收支",
       "description": "只建 15 分钟草稿。个人收支需账户，情侣支出用 payer 与 split。缺关键字段先追问，复用 request_id 不能改变内容。",
       "inputSchema": {
-        "type": "object",
-        "properties": {
-          "book_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
-          },
-          "request_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]{8,96}$"
-          },
-          "kind": {
-            "type": "string",
-            "enum": [
-              "expense",
-              "income"
-            ]
-          },
-          "amount_minor": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 9007199254740991
-          },
-          "currency": {
-            "type": "string",
-            "enum": [
-              "CNY"
-            ]
-          },
-          "occurred_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "account_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
-          },
-          "category_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
-          },
-          "new_category": {
-            "type": "object",
-            "properties": {
-              "name": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 48
-              },
-              "parent_id": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 96,
-                "pattern": "^[A-Za-z0-9_-]+$"
-              }
-            },
-            "additionalProperties": false,
-            "required": [
-              "name"
-            ],
-            "description": "规范化后同名则复用。缺省 parent_id 表示根。"
-          },
-          "payer": {
-            "type": "string",
-            "enum": [
-              "self",
-              "partner"
-            ]
-          },
-          "split": {
-            "type": "string",
-            "enum": [
-              "equal",
-              "custom"
-            ]
-          },
-          "self_share_minor": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          }
-        },
         "additionalProperties": false,
-        "required": [
-          "book_id",
-          "request_id",
-          "kind",
-          "amount_minor",
-          "currency",
-          "occurred_at"
-        ],
-        "oneOf": [
-          {
-            "required": [
-              "category_id"
-            ]
-          },
-          {
-            "required": [
-              "new_category"
-            ]
-          }
-        ],
         "allOf": [
           {
             "oneOf": [
               {
-                "required": [
-                  "account_id"
-                ],
                 "not": {
                   "anyOf": [
                     {
@@ -802,75 +759,217 @@
                       ]
                     }
                   ]
-                }
+                },
+                "required": [
+                  "account_id"
+                ]
               },
               {
-                "required": [
-                  "payer",
-                  "split"
-                ],
                 "properties": {
                   "kind": {
                     "const": "expense"
                   }
-                }
+                },
+                "required": [
+                  "payer",
+                  "split"
+                ]
               }
             ]
           }
-        ]
-      },
-      "outputSchema": {
-        "type": "object",
-        "properties": {
-          "draft_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
-          },
-          "status": {
-            "type": "string",
-            "enum": [
-              "pending_review"
+        ],
+        "oneOf": [
+          {
+            "required": [
+              "category_id"
             ]
           },
-          "self_share_minor": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
-          "receivable_minor": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
-          "review_path": {
-            "type": "string",
+          {
+            "required": [
+              "new_category"
+            ]
+          }
+        ],
+        "properties": {
+          "account_id": {
+            "maxLength": 96,
             "minLength": 1,
-            "maxLength": 255,
-            "pattern": "^/b/[A-Za-z0-9_-]+/review/[A-Za-z0-9_-]+$"
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
           },
-          "expires_at": {
-            "type": "string",
-            "format": "date-time"
+          "amount_minor": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
           },
-          "warnings": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+          "book_id": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "category_id": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "currency": {
+            "enum": [
+              "CNY"
+            ],
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "expense",
+              "income"
+            ],
+            "type": "string"
+          },
+          "new_category": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 48,
+                "minLength": 1,
+                "type": "string"
+              },
+              "parent_id": {
+                "maxLength": 96,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              }
             },
-            "maxItems": 500
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "payer": {
+            "enum": [
+              "self",
+              "partner"
+            ],
+            "type": "string"
+          },
+          "request_id": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]{8,96}$",
+            "type": "string"
+          },
+          "self_share_minor": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "split": {
+            "enum": [
+              "equal",
+              "custom"
+            ],
+            "type": "string"
           }
         },
-        "additionalProperties": false,
         "required": [
-          "draft_id",
-          "status",
-          "review_path",
-          "expires_at"
-        ]
+          "book_id",
+          "request_id",
+          "kind",
+          "amount_minor",
+          "currency",
+          "occurred_at"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "const": "pending_review"
+              }
+            },
+            "required": [
+              "draft_id",
+              "review_path",
+              "expires_at"
+            ]
+          },
+          {
+            "properties": {
+              "status": {
+                "const": "needs_input"
+              }
+            },
+            "required": [
+              "missing"
+            ]
+          }
+        ],
+        "properties": {
+          "draft_id": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "missing": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 500,
+            "type": "array"
+          },
+          "receivable_minor": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "review_path": {
+            "maxLength": 255,
+            "minLength": 1,
+            "pattern": "^/b/(personal|pair)/assistant$",
+            "type": "string"
+          },
+          "self_share_minor": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "pending_review",
+              "needs_input"
+            ],
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 500,
+            "type": "array"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
       },
       "annotations": {
         "readOnlyHint": false
@@ -881,51 +980,51 @@
       "title": "查询草稿回执",
       "description": "只查由当前连接创建且权限仍有效的草稿。正式入账后才能提供流水编号。",
       "inputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
           "book_id": {
-            "type": "string",
-            "minLength": 1,
             "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
           },
           "draft_id": {
-            "type": "string",
-            "minLength": 1,
             "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
           }
         },
-        "additionalProperties": false,
         "required": [
           "book_id",
           "draft_id"
-        ]
+        ],
+        "type": "object"
       },
       "outputSchema": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
+          "entry_id": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
           "status": {
-            "type": "string",
             "enum": [
               "pending_review",
               "awaiting_approval",
               "posted",
               "cancelled",
               "expired"
-            ]
-          },
-          "entry_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 96,
-            "pattern": "^[A-Za-z0-9_-]+$"
+            ],
+            "type": "string"
           }
         },
-        "additionalProperties": false,
         "required": [
           "status"
-        ]
+        ],
+        "type": "object"
       },
       "annotations": {
         "readOnlyHint": true
