@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/2892862085/SwiftTally-app/backend/internal/domain"
 	"github.com/2892862085/SwiftTally-app/backend/internal/service"
@@ -534,7 +535,7 @@ func (s *Server) mergeCategory(w http.ResponseWriter, r *http.Request) {
 	}
 	catID := PathParam(r, "category_id")
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
+	tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
 	if txErr != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
 		return
@@ -574,6 +575,10 @@ func (s *Server) mergeCategory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "停用原分类失败"))
 		return
 	}
+	if err := tx.RecordChange(r.Context(), "category", catID, "merged"); err != nil {
+		writeError(w, r, unavailable())
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "提交失败"))
 		return
@@ -604,25 +609,33 @@ type AccountView struct {
 	RestoreRule         string `json:"restore_rule,omitempty"`
 	IncludeInForecast   bool   `json:"include_in_forecast"`
 	BalanceMinor        *int64 `json:"balance_minor,omitempty"`
+	MovementMinor       int64  `json:"movement_minor"`
 	AvailableLimitMinor *int64 `json:"available_limit_minor,omitempty"`
 	FreeMinor           *int64 `json:"free_minor,omitempty"`
 	Archived            bool   `json:"archived"`
 	Version             int64  `json:"version"`
 }
 
+const accountSelect = `SELECT a.id,a.name,a.class,a.subtype,a.baseline_at,a.baseline_minor,a.limit_minor,
+ a.used_principal_minor,a.frozen_minor,a.revolving,a.restore_rule,a.include_in_forecast,
+ (a.archived_at IS NOT NULL),a.version,COALESCE(t.delta_minor,0),
+ COALESCE((SELECT SUM(reserved_minor) FROM reservations WHERE book_id=a.book_id AND account_id=a.id),0)
+ FROM accounts a LEFT JOIN account_totals t ON t.book_id=a.book_id AND t.account_id=a.id
+ WHERE a.book_id=?`
+
 func (s *Server) loadAccountView(r *http.Request, bookID, accountID string) (*AccountView, *domain.AppError) {
+	return scanAccount(s.DB.QueryRowContext(r.Context(), s.DB.Rebind(accountSelect+" AND a.id=?"), bookID, accountID))
+}
+
+func scanAccount(row interface{ Scan(...any) error }) (*AccountView, *domain.AppError) {
 	var av AccountView
 	var baselineAt sql.NullTime
 	var baselineMinor, limitMinor, usedPrincipal, frozenMinor sql.NullInt64
 	var revolving sql.NullBool
-	err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT id, name, class, subtype, baseline_at, baseline_minor, limit_minor,
-		        used_principal_minor, frozen_minor, revolving, restore_rule,
-		        include_in_forecast, (archived_at IS NOT NULL), version
-		   FROM accounts WHERE book_id = ? AND id = ?`), bookID, accountID).
-		Scan(&av.ID, &av.Name, &av.Class, &av.Subtype, &baselineAt, &baselineMinor,
-			&limitMinor, &usedPrincipal, &frozenMinor, &revolving, &av.RestoreRule,
-			&av.IncludeInForecast, &av.Archived, &av.Version)
+	var reserved int64
+	err := row.Scan(&av.ID, &av.Name, &av.Class, &av.Subtype, &baselineAt, &baselineMinor,
+		&limitMinor, &usedPrincipal, &frozenMinor, &revolving, &av.RestoreRule, &av.IncludeInForecast,
+		&av.Archived, &av.Version, &av.MovementMinor, &reserved)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, domain.ErrNotVisible("账户不存在")
@@ -642,26 +655,8 @@ func (s *Server) loadAccountView(r *http.Request, bookID, accountID string) (*Ac
 		if av.BaselineMinor == nil {
 			return &av, nil
 		}
-		// 普通账户余额 = 期初余额 + 全部有效变动（含冲回行）。
-		var moves int64
-		if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT COALESCE(SUM(m.delta_minor), 0)
-			   FROM movements m
-			   JOIN entry_revisions r ON r.id = m.revision_id
-			   JOIN entries e ON e.id = r.entry_id AND e.book_id = r.book_id
-			  WHERE m.book_id = ? AND m.account_id = ?
-			    AND e.status <> 'voided'`),
-			bookID, accountID).Scan(&moves); err != nil {
-			return nil, domain.NewError(domain.CodeTemporary, "计算余额失败")
-		}
-		bal := *av.BaselineMinor + moves
+		bal := *av.BaselineMinor + av.MovementMinor
 		av.BalanceMinor = &bal
-
-		// 自由余额 = 余额 − 已绑定预留
-		var reserved int64
-		_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT COALESCE(SUM(reserved_minor), 0) FROM reservations
-			  WHERE book_id = ? AND account_id = ?`), bookID, accountID).Scan(&reserved)
 		free := bal - reserved
 		av.FreeMinor = &free
 	} else {
@@ -719,7 +714,7 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	query := `SELECT id FROM accounts WHERE book_id = ?`
+	query := accountSelect
 	args := []any{c.BookID}
 	if v := q.Get("class"); v != "" {
 		if v != "ordinary" && v != "credit" && v != "long_term" {
@@ -733,36 +728,40 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	if q.Get("archived") != "true" {
 		query += ` AND archived_at IS NULL`
 	}
-	query += ` ORDER BY created_at, id LIMIT ?`
+	if cursor := q.Get("cursor"); cursor != "" {
+		last, appErr := decodeCursor(cursor, c.BookID, "accounts")
+		if appErr != nil {
+			writeError(w, r, appErr)
+			return
+		}
+		query += ` AND (a.created_at,a.id)>(SELECT created_at,id FROM accounts WHERE book_id=? AND id=?)`
+		args = append(args, c.BookID, last)
+	}
+	query += ` ORDER BY a.created_at,a.id LIMIT ?`
 	args = append(args, limit+1)
-
 	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(query), args...)
 	if err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "读取账户失败"))
+		writeError(w, r, unavailable())
 		return
 	}
 	defer rows.Close()
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			writeError(w, r, domain.NewError(domain.CodeTemporary, "读取账户失败"))
-			return
-		}
-		ids = append(ids, id)
-	}
 	items := []*AccountView{}
-	for _, id := range ids {
-		av, appErr := s.loadAccountView(r, c.BookID, id)
+	for rows.Next() {
+		av, appErr := scanAccount(rows)
 		if appErr != nil {
-			continue
+			writeError(w, r, appErr)
+			return
 		}
 		items = append(items, av)
 	}
+	if rows.Err() != nil {
+		writeError(w, r, unavailable())
+		return
+	}
 	out := map[string]any{"items": items}
-	if len(ids) > limit {
+	if len(items) > limit {
 		out["items"] = items[:limit]
-		out["next_cursor"] = encodeCursor(c.BookID, "accounts", ids[limit-1])
+		out["next_cursor"] = encodeCursor(c.BookID, "accounts", items[limit-1].ID)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -900,7 +899,33 @@ func (s *Server) getAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, appErr)
 		return
 	}
+	if raw := r.URL.Query().Get("at"); raw != "" {
+		at, err := store.ParseTime(raw)
+		if err != nil {
+			writeError(w, r, invalid("at 须为 RFC 3339 时间戳"))
+			return
+		}
+		if err := s.accountAt(r, c.BookID, av, at); err != nil {
+			writeError(w, r, unavailable())
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, av)
+}
+
+// 对账才按截止时间查询。用全账本合计减去截止之后的变动，近期对账只涉及少量明细。
+func (s *Server) accountAt(r *http.Request, bookID string, av *AccountView, at time.Time) error {
+	err := s.DB.QueryRowContext(r.Context(), `SELECT COALESCE((SELECT delta_minor FROM account_totals
+  WHERE book_id=$1 AND account_id=$2),0)-COALESCE(SUM(m.delta_minor),0)
+  FROM movements m JOIN entry_revisions rv ON rv.id=m.revision_id AND rv.book_id=m.book_id
+  JOIN entries e ON e.id=rv.entry_id AND e.book_id=rv.book_id
+  WHERE m.book_id=$1 AND m.account_id=$2 AND m.effective_at>$3 AND e.status<>'voided'`, bookID, av.ID, at).Scan(&av.MovementMinor)
+	if err == nil && av.BalanceMinor != nil {
+		delta := *av.BaselineMinor + av.MovementMinor - *av.BalanceMinor
+		*av.BalanceMinor += delta
+		*av.FreeMinor += delta
+	}
+	return err
 }
 
 func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
@@ -1140,6 +1165,12 @@ func (s *Server) reconcileAccount(w http.ResponseWriter, r *http.Request) {
 		// 兼容旧客户端首次补录提交的 adjust，避免把初始余额记成一笔流水。
 		in.Mode = "baseline"
 	}
+	if av.BalanceMinor != nil && in.Mode != "baseline" {
+		if err := s.accountAt(r, c.BookID, av, at); err != nil {
+			writeError(w, r, unavailable())
+			return
+		}
+	}
 	calculated := int64(0)
 	if av.BalanceMinor != nil {
 		calculated = *av.BalanceMinor
@@ -1164,12 +1195,13 @@ func (s *Server) reconcileAccount(w http.ResponseWriter, r *http.Request) {
 	case "baseline":
 		// 补录的是截止时刻的实际余额。扣除此前的变动，避免重复计算已有流水。
 		res, err := s.DB.ExecContext(r.Context(),
-			`UPDATE accounts a SET baseline_at = $1, baseline_minor = $2::bigint - (
-			    SELECT COALESCE(SUM(m.delta_minor), 0) FROM movements m
+			`UPDATE accounts a SET baseline_at = $1, baseline_minor = $2::bigint
+			    - COALESCE((SELECT delta_minor FROM account_totals WHERE book_id=a.book_id AND account_id=a.id),0)
+			    + (SELECT COALESCE(SUM(m.delta_minor), 0) FROM movements m
 			    JOIN entry_revisions rv ON rv.id = m.revision_id
 			    JOIN entries e ON e.id = rv.entry_id AND e.book_id = rv.book_id
 			    WHERE m.book_id = a.book_id AND m.account_id = a.id
-			      AND m.effective_at <= $1 AND e.status <> 'voided'
+			      AND m.effective_at > $1 AND e.status <> 'voided'
 			  ), version = version + 1
 			  WHERE a.book_id = $3 AND a.id = $4 AND a.version = $5`,
 			at, in.ActualMinor, c.BookID, accountID, expected)
@@ -1193,7 +1225,7 @@ func (s *Server) reconcileAccount(w http.ResponseWriter, r *http.Request) {
 
 	case "adjust":
 		// adjust 写调整流水，不伪装成消费
-		tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
+		tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
 		if txErr != nil {
 			writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
 			return
@@ -1231,6 +1263,10 @@ func (s *Server) reconcileAccount(w http.ResponseWriter, r *http.Request) {
 		if err := tx.WriteAudit(r.Context(), "account.reconcile", accountID, "adjusted",
 			map[string]any{"difference_minor": diff, "reason": in.Reason}); err != nil {
 			writeError(w, r, domain.NewError(domain.CodeTemporary, "写审计失败"))
+			return
+		}
+		if err := tx.RecordChange(r.Context(), "entry", adjID, "created"); err != nil {
+			writeError(w, r, unavailable())
 			return
 		}
 		if err := tx.Commit(); err != nil {

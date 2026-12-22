@@ -21,7 +21,7 @@ import {
   Sparkle,
   Sun,
 } from '@phosphor-icons/react'
-import { days, monthOf, monthShift, pad, shiftDay } from '@/lib/ledger'
+import { days, fmt, monthOf, monthShift, pad, shiftDay } from '@/lib/ledger'
 import { Cat } from './Art'
 import { useApp } from './context'
 import { Modal } from './UI'
@@ -42,6 +42,41 @@ const monthIcons = [
 ]
 
 type Bounds = { min?: string; max?: string }
+
+/** 同日收支分别占一行，退款只冲减支出；金额隐藏时 title 与辅助读屏也不得泄漏。 */
+export function DayAmounts({ totals }: { totals?: { earned: number; spent: number } }) {
+  const { hidden } = useApp()
+  if (hidden || !totals || (!totals.earned && !totals.spent)) return <small />
+  function line(value: number, earned: boolean) {
+    if (!value) return null
+    const caption = (earned ? '收入' : value < 0 ? '净退回' : '支出') + ' ¥' + fmt(Math.abs(value))
+    const amount = Math.abs(value)
+    const compact = (unit: number) => Number((amount / unit).toFixed(amount >= unit * 100 ? 0 : 1))
+    const text =
+      (earned ? '+' : value < 0 ? '退' : '') +
+      (amount >= 1e10
+        ? compact(1e10) + '亿'
+        : amount >= 1e6
+          ? compact(1e6) + '万'
+          : fmt(amount, true).replaceAll(',', ''))
+    return (
+      <small
+        className={earned ? 'dayIncome' : 'dayCost'}
+        title={caption}
+        aria-label={caption}
+        data-dense={text.length >= 7}
+      >
+        {text}
+      </small>
+    )
+  }
+  return (
+    <>
+      {line(totals.earned, true)}
+      {line(totals.spent, false)}
+    </>
+  )
+}
 function outside(value: string, { min, max }: Bounds) {
   return !!((min && value < min.slice(0, value.length)) || (max && value > max.slice(0, value.length)))
 }

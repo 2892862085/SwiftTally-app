@@ -12,6 +12,10 @@ export type Page =
   | 'goals'
   | 'assistant'
   | 'together'
+  | 'calendar'
+  | 'wishes'
+  | 'salary'
+  | 'cooling'
   | 'inbox'
   | 'settings'
 export type Panel =
@@ -69,11 +73,12 @@ type Context = {
   user: Person
   setUsername: (name: string, personalBookName?: string) => void
   /**
-   * 远端写入：执行一次 API 调用，成功后重拉账本并提示。
+   * 远端写入：执行一次 API 调用，成功后按变更序号更新账本并提示。
    * fn 返回字符串时作为提示文案，否则用 message。失败时保留输入并返回 false。
    */
   act: (fn: () => Promise<unknown>, message?: string) => Promise<boolean>
   refreshBooks: () => Promise<void>
+  syncCurrent: () => Promise<void>
   /** 退出登录并清理当前用户缓存。 */
   logout: () => Promise<void>
 }

@@ -18,6 +18,10 @@ import (
 
 // Always use a new schema, including on concurrent connections. Never use ST_DB_DSN.
 func registrationDB(t *testing.T) *store.DB {
+	return migratedDB(t, "")
+}
+
+func migratedDB(t *testing.T, before string) *store.DB {
 	t.Helper()
 	dsn := os.Getenv("ST_TEST_DB_DSN")
 	if dsn == "" {
@@ -58,6 +62,9 @@ func registrationDB(t *testing.T) *store.DB {
 		t.Fatal("missing migrations", err)
 	}
 	for _, file := range files {
+		if filepath.Base(file) == before {
+			break
+		}
 		sql, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/lib/pq"
+
 	"github.com/2892862085/SwiftTally-app/backend/internal/domain"
 	"github.com/2892862085/SwiftTally-app/backend/internal/store"
 )
@@ -424,16 +426,17 @@ func (s *Server) listStatementEntries(w http.ResponseWriter, r *http.Request) {
 		}
 		ids = append(ids, entryID)
 	}
-	items := []*EntryView{}
-	for _, id := range ids {
-		ev, appErr := s.loadEntryView(r, c.BookID, id)
-		if appErr != nil {
-			continue
-		}
-		items = append(items, ev)
+	if rows.Err() != nil {
+		writeError(w, r, unavailable())
+		return
+	}
+	items, err := s.entryViews(r, entrySelect+` AND e.id=ANY(?::text[])`, c.BookID, pq.Array(ids))
+	if err != nil {
+		writeError(w, r, unavailable())
+		return
 	}
 	out := map[string]any{"items": items}
-	if len(ids) > limit {
+	if len(items) > limit {
 		out["items"] = items[:limit]
 	}
 	writeJSON(w, http.StatusOK, out)

@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@phosphor-icons/react": "^2.1.10",
+    "lunar-typescript": "1.8.8",
     "next": "^16.5.3",
     "papaparse": "^5.7.2",
     "react": "^19.3.1",

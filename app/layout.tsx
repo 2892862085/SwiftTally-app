@@ -3,6 +3,7 @@ import './globals.css'
 import './responsive.css'
 import './controls.css'
 import './settings.css'
+import './planning.css'
 
 export const metadata: Metadata = {
   title: '爪爪记账 · SwiftTally',

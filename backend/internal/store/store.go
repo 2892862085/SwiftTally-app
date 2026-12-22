@@ -92,6 +92,21 @@ func (db *DB) BeginLedgerTx(ctx context.Context, bookID, actor string) (*Tx, err
 	return &Tx{tx: tx, db: db, bookID: bookID, actor: actor}, nil
 }
 
+// BeginEntryTx 与 PostEntry 使用相同锁序，先锁账本，再写流水和汇总。
+// 否则并发更正可能持有汇总行等待账本，而新增正持有账本等待汇总行。
+func (db *DB) BeginEntryTx(ctx context.Context, bookID, actor string) (*Tx, error) {
+	tx, err := db.BeginLedgerTx(ctx, bookID, actor)
+	if err != nil {
+		return nil, err
+	}
+	var seq int64
+	if err := tx.QueryRow(ctx, "SELECT change_seq FROM books WHERE id=? FOR UPDATE", bookID).Scan(&seq); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
 // Exec 执行写语句。
 func (t *Tx) Exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	return t.tx.ExecContext(ctx, t.db.Rebind(query), args...)
@@ -283,6 +298,15 @@ func (t *Tx) EnqueueOutbox(ctx context.Context, eventID, topic string, payload a
 		 ON CONFLICT (event_id) DO NOTHING`,
 		newID("obx"), nullIfEmpty(t.bookID), eventID, topic, payloadJSON, Now(), Now())
 	return err
+}
+
+// RecordChange 为不需要回传序号的操作一并推进序号和日志。
+func (t *Tx) RecordChange(ctx context.Context, subject, subjectID, action string) error {
+	seq, err := t.NextBookSeq(ctx)
+	if err != nil {
+		return err
+	}
+	return t.AppendChange(ctx, seq, subject, subjectID, action, nil)
 }
 
 // AppendChange 追加增量变更记录，按账本递增序号。

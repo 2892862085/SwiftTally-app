@@ -259,11 +259,19 @@ export function EntryRow({ e }: { e: Entry }) {
   }
   const detail = () => open({ kind: 'detail', id: e.id })
   const caption = book.shared
-    ? e.paid === e.amount
-      ? '我付'
-      : !e.paid
-        ? '对方付'
-        : '共同付款'
+    ? e.kind === '收入'
+      ? '共同收入'
+      : e.kind === '退款'
+        ? e.paid === undefined
+          ? '共同退款'
+          : e.paid
+            ? '我收到退款'
+            : '对方收到退款'
+        : e.paid === e.amount
+          ? '我付'
+          : !e.paid
+            ? '对方付'
+            : '共同付款'
     : e.account + (e.to ? ' → ' + e.to : '')
   return (
     <button
@@ -312,7 +320,17 @@ export function EntryRow({ e }: { e: Entry }) {
     </button>
   )
 }
-export function DaysList({ rows, home = false }: { rows: Entry[]; home?: boolean }) {
+export function DaysList({
+  rows,
+  home = false,
+  start = 0,
+  limit = rows.length,
+}: {
+  rows: Entry[]
+  home?: boolean
+  start?: number
+  limit?: number
+}) {
   const { today, month, money, open, book, go } = useApp()
   const grouped = new Map<string, Entry[]>()
   if (home && today.startsWith(month)) grouped.set(today, [])
@@ -321,9 +339,14 @@ export function DaysList({ rows, home = false }: { rows: Entry[]; home?: boolean
     if (!grouped.has(key)) grouped.set(key, [])
     grouped.get(key)!.push(e)
   }
+  let offset = 0
   return (
     <div>
       {Array.from(grouped, ([date, entries]) => {
+        // 同一天可跨页，日期标题始终使用整天的筛选合计。
+        const page = entries.slice(Math.max(0, start - offset), Math.max(0, start + limit - offset))
+        offset += entries.length
+        if (entries.length && !page.length) return null
         const earned = sum(entries, income),
           spent = sum(entries, cost)
         return (
@@ -346,7 +369,7 @@ export function DaysList({ rows, home = false }: { rows: Entry[]; home?: boolean
               </small>
             </div>
             {entries.length ? (
-              entries.map((e) => <EntryRow key={e.id} e={e} />)
+              page.map((e) => <EntryRow key={e.id} e={e} />)
             ) : (
               <Empty
                 title="这天还没有记录"

@@ -293,46 +293,14 @@ func budgetRemaining(ctx context.Context, tx *store.Tx, c Context, at time.Time)
 	local := at.In(loc)
 	month := local.Format("2006-01")
 
-	var limit int64
-	err := tx.QueryRow(ctx,
-		`SELECT limit_minor FROM budgets WHERE book_id = ? AND period_month = ?`,
-		c.BookID, month).Scan(&limit)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, sql.ErrNoRows
-		}
-		return 0, err
-	}
-
-	// 当月已入账净支出
 	start := time.Date(local.Year(), local.Month(), 1, 0, 0, 0, 0, loc)
-	end := start.AddDate(0, 1, 0)
-	var net int64
-	err = tx.QueryRow(ctx,
-		`SELECT COALESCE(SUM(r.amount_minor), 0)
-		   FROM entry_revisions r
-		   JOIN entries e ON e.id = r.entry_id AND e.book_id = r.book_id
-		  WHERE r.book_id = ? AND e.status = 'posted' AND e.kind = 'expense'
-		    AND r.occurred_at >= ? AND r.occurred_at < ?
-		    AND r.revision = e.current_version`,
-		c.BookID, start.UTC(), end.UTC()).Scan(&net)
-	if err != nil {
-		return 0, err
-	}
-
-	// 减去当月退款
-	var refunded int64
-	err = tx.QueryRow(ctx,
-		`SELECT COALESCE(SUM(r.amount_minor), 0)
-		   FROM entry_revisions r
-		   JOIN entries e ON e.id = r.entry_id AND e.book_id = r.book_id
-		  WHERE r.book_id = ? AND e.status = 'posted' AND e.kind = 'refund'
-		    AND r.occurred_at >= ? AND r.occurred_at < ?
-		    AND r.revision = e.current_version`,
-		c.BookID, start.UTC(), end.UTC()).Scan(&refunded)
-	if err != nil {
-		return 0, err
-	}
-
-	return limit - net + refunded, nil
+	var remaining int64
+	err := tx.QueryRow(ctx,
+		`SELECT b.limit_minor - COALESCE((
+		    SELECT SUM(d.net_minor) FROM daily_expenses d
+		    WHERE d.book_id = b.book_id AND d.day >= ? AND d.day < ?
+		  ), 0)
+		  FROM budgets b WHERE b.book_id = ? AND b.period_month = ?`,
+		store.FormatDate(start), store.FormatDate(start.AddDate(0, 1, 0)), c.BookID, month).Scan(&remaining)
+	return remaining, err
 }

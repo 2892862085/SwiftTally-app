@@ -2,12 +2,14 @@ import { useState } from 'react'
 import {
   ArrowRight,
   CalendarBlank,
+  CalendarHeart,
   Calculator,
   CaretRight,
   CheckCircle,
   Eye,
   EyeSlash,
   Heart,
+  HourglassMedium,
   Sparkle,
   Target,
   PawPrint,
@@ -125,7 +127,7 @@ export function BillCard({ compact = false }: { compact?: boolean }) {
           <Heart className="text-green" size={22} />
           共同账本
         </h2>
-        <p>双方可见正式流水和分摊明细，个人账户保持私密。</p>
+        <p>双方共享收支、分摊、日历和心愿。个人账户、薪资试算与想买清单仅自己可见。</p>
         <button className="soft" onClick={() => go('together')}>
           查看往来与结算 <ArrowRight />
         </button>
@@ -263,6 +265,7 @@ export function Home() {
   return (
     <div className="home">
       <Hero />
+      <PlanShortcuts />
       {space.assistant ? (
         <form
           className="ask"
@@ -290,10 +293,39 @@ export function Home() {
         </button>
       )}
       <section className="recent">
-        <DaysList rows={rows} home />
+        <DaysList rows={rows} home limit={8} />
         {!rows.length && !today.startsWith(month) && <Empty title="本月还没有流水" />}
       </section>
       <BillCard compact />
+    </div>
+  )
+}
+
+export function PlanShortcuts({ pair }: { pair?: boolean }) {
+  const { book, go } = useApp()
+  const shared = pair ?? book.shared
+  return (
+    <div className="planShortcuts">
+      <button onClick={() => go(shared ? 'calendar' : 'salary')}>
+        <span className="mark">
+          {shared ? <CalendarHeart size={24} weight="duotone" /> : <Calculator size={24} weight="duotone" />}
+        </span>
+        <span>
+          <strong>{shared ? '情侣日历' : '薪资计算器'}</strong>
+          <small>{shared ? '每日收支与纪念日' : '算到手和每秒收入'}</small>
+        </span>
+        <CaretRight size={16} />
+      </button>
+      <button onClick={() => go(shared ? 'wishes' : 'cooling')}>
+        <span className="mark peach">
+          {shared ? <Heart size={24} weight="duotone" /> : <HourglassMedium size={24} weight="duotone" />}
+        </span>
+        <span>
+          <strong>{shared ? '约会心愿池' : '消费冷静期'}</strong>
+          <small>{shared ? '一起选下次约会' : '想买的先放一放'}</small>
+        </span>
+        <CaretRight size={16} />
+      </button>
     </div>
   )
 }

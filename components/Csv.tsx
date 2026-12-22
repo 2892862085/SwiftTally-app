@@ -19,8 +19,10 @@ export function exportCsv(rows: Item[], shared: boolean) {
     : headings
   const values = rows.map((e) => {
     const first = [e.id, e.time + ':00+08:00', e.kind, (e.amount / 100).toFixed(2)]
+    // 共同收入不涉及结算；历史缺失分摊时也留空，不生成 NaN 或虚构的实付。
+    const split = (value?: number) => (e.kind === '收入' || value === undefined ? '' : value / 100)
     return shared
-      ? [...first, e.category, e.title, e.paid! / 100, e.share! / 100]
+      ? [...first, e.category, e.title, split(e.paid), split(e.share)]
       : [...first, e.account, e.to || '', e.category, e.title, e.origin || '', '成功']
   })
   download(

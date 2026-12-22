@@ -1,11 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { DownloadSimple, Funnel } from '@phosphor-icons/react'
 import {
-  active,
   cents,
   claimLeft,
   cost,
-  fmt,
+  dailyTotals,
   id,
   income,
   isBack,
@@ -16,15 +15,16 @@ import {
   together,
   types,
   type Kind,
+  type Entry,
 } from '@/lib/ledger'
-import { CalendarDays, DateField } from './Calendar'
+import { CalendarDays, DateField, DayAmounts } from './Calendar'
 import { useApp } from './context'
 import { DaysList, Empty, EntryRow, Field, Form, Info, Modal, Segment } from './UI'
 import { exportCsv } from './Csv'
 import * as api from '@/lib/api'
-import { postItem, restoreItem, voidItem } from '@/lib/remote'
+import { postItem, restoreItem, voidItem, readHistory } from '@/lib/remote'
 export function Entries() {
-  const { book, filters, open, report: r, month, setMonth, money, hidden } = useApp()
+  const { book, filters, open, report: r, month, setMonth, money, hidden, go } = useApp()
   const [keyword, setKeyword] = useState(''),
     [cat, setCat] = useState(filters.category || ''),
     [account, setAccount] = useState(filters.account || ''),
@@ -37,20 +37,37 @@ export function Entries() {
     [selectedDay, setDay] = useState(filters.day || '')
   const day = selectedDay.startsWith(month) ? selectedDay : ''
   const [show, setShow] = useState(Boolean(cat || account || kind))
-  const rows = r.rows.filter(
-    (e) =>
-      [e.title, e.category, e.tags, e.note, e.channel, e.id]
-        .join(' ')
-        .toLowerCase()
-        .includes(keyword.trim().toLowerCase()) &&
-      (!cat || e.category === cat) &&
-      (!account || account === e.account || account === e.to) &&
-      (!kind || e.kind === kind) &&
-      (!min || e.amount >= Math.round(+min * 100)) &&
-      (!max || e.amount <= Math.round(+max * 100)) &&
-      (!source || (e.source || '手记') === source),
+  const search = keyword.trim().toLowerCase()
+  const rows = useMemo(
+    () =>
+      r.rows.filter(
+        (e) =>
+          (!search ||
+            [e.title, e.category, e.tags, e.note, e.channel, e.id]
+              .join(' ')
+              .toLowerCase()
+              .includes(search)) &&
+          (!cat || e.category === cat) &&
+          (!account || account === e.account || account === e.to) &&
+          (!kind || e.kind === kind) &&
+          (!min || e.amount >= Math.round(+min * 100)) &&
+          (!max || e.amount <= Math.round(+max * 100)) &&
+          (!source || (e.source || '手记') === source),
+      ),
+    [r.rows, search, cat, account, kind, min, max, source],
   )
-  const visible = day ? rows.filter((e) => e.time.startsWith(day)) : rows
+  const visible = useMemo(() => (day ? rows.filter((e) => e.time.startsWith(day)) : rows), [rows, day])
+  const ordered = useMemo(
+    () => (sort ? [...visible].sort((a, b) => b.amount - a.amount) : visible),
+    [sort, visible],
+  )
+  const pageSize = 100
+  const [page, setPage] = useState(0)
+  useEffect(() => setPage(0), [month, day, search, cat, account, kind, min, max, source, sort])
+  const pages = Math.ceil(visible.length / pageSize)
+  const current = Math.max(0, Math.min(page, pages - 1))
+  const start = current * pageSize
+  const byDay = useMemo(() => dailyTotals(view === '日历' ? rows : []), [rows, view])
   function clear() {
     setKeyword('')
     setCat('')
@@ -142,6 +159,11 @@ export function Entries() {
         </div>
       )}
       <Segment values={['列表', '日历']} current={view} choose={setView} />
+      {book.shared && (
+        <button className="link" onClick={() => go('calendar', { day })}>
+          打开情侣日历 · 节日与计划
+        </button>
+      )}
       {view === '日历' && (
         <CalendarDays
           month={month}
@@ -150,21 +172,11 @@ export function Entries() {
           selected={day}
           select={(d) => setDay(day === d ? '' : d)}
           detail={(d) => {
-            const entries = rows.filter((e) => e.time.startsWith(d))
-            const v = sum(entries, cost)
-            const earned = sum(entries, income)
             const bill = r.bills.some((b) => b.due === d)
-            const value = v || earned
-            const prefix = v ? '' : '+'
-            const amount = hidden || !value ? '' : prefix + fmt(value, true)
             return (
               <>
                 {bill && <i className="dueDot" aria-label="待缴账单" role="img" />}
-                <small className={v ? 'dayCost' : 'dayIncome'} title={amount}>
-                  {amount && Math.abs(value) >= 1_000_000
-                    ? prefix + Number((value / 1_000_000).toFixed(1)) + '万'
-                    : amount}
-                </small>
+                <DayAmounts totals={byDay.get(d)} />
               </>
             )
           }}
@@ -188,14 +200,12 @@ export function Entries() {
       {visible.length ? (
         sort ? (
           <div>
-            {[...visible]
-              .sort((a, b) => b.amount - a.amount)
-              .map((e) => (
-                <EntryRow key={e.id} e={e} />
-              ))}
+            {ordered.slice(start, start + pageSize).map((e) => (
+              <EntryRow key={e.id} e={e} />
+            ))}
           </div>
         ) : (
-          <DaysList rows={visible} />
+          <DaysList rows={visible} start={start} limit={pageSize} />
         )
       ) : (
         <Empty
@@ -206,14 +216,54 @@ export function Entries() {
           }
         />
       )}
+      {pages > 1 && (
+        <div className="between">
+          <button
+            className="soft"
+            disabled={!current}
+            onClick={() => {
+              setPage(current - 1)
+              window.scrollTo(0, 0)
+            }}
+          >
+            上一页
+          </button>
+          <small>
+            第 {current + 1} / {pages} 页
+          </small>
+          <button
+            className="soft"
+            disabled={current + 1 >= pages}
+            onClick={() => {
+              setPage(current + 1)
+              window.scrollTo(0, 0)
+            }}
+          >
+            下一页
+          </button>
+        </div>
+      )}
     </section>
   )
 }
 export function Detail({ id: entryId }: { id: string }) {
-  const { book, now, open, close, money, hidden, index, act } = useApp()
+  const { book, now, open, close, money, hidden, index, act, setMonth } = useApp()
+  const [related, setRelated] = useState<Entry[] | null>()
+  useEffect(() => {
+    const controller = new AbortController()
+    readHistory(index, entryId, controller.signal)
+      .then((rows) => {
+        if (!controller.signal.aborted) setRelated(rows.filter((e) => !e.status && e.id !== entryId))
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setRelated(null)
+      })
+    return () => controller.abort()
+  }, [index, entryId])
   const found = book.entries.find((r) => r.id === entryId)
   const [confirm, setConfirm] = useState(false)
   const [refund, setRefund] = useState(false)
+  const refundIntent = useRef<{ payload: string; key: string } | null>(null)
   // 流水可能刚被作废或移到别的账本，此时本地已查不到，提示后关闭而不是崩溃
   if (!found) {
     return (
@@ -226,9 +276,9 @@ export function Detail({ id: entryId }: { id: string }) {
     )
   }
   const e = found
-  const remaining = left(book, e),
+  const linked = related ?? book.entries.filter((x) => !x.status && (x.origin === e.id || e.origin === x.id))
+  const remaining = left({ ...book, entries: linked }, e),
     shared = book.shared
-  const linked = active(book).filter((x) => x.origin === e.id || e.origin === x.id)
   function back(kind: Kind) {
     open({
       kind: 'new',
@@ -252,21 +302,29 @@ export function Detail({ id: entryId }: { id: string }) {
             const amount = cents(String(data.get('amount')))
             const paid = data.get('receiver') === '我' ? amount : 0
             const time = String(data.get('date'))
+            const payload = JSON.stringify([e.id, amount, paid, time, index.entryVersion[e.id]])
+            if (refundIntent.current?.payload !== payload)
+              refundIntent.current = { payload, key: api.newIdempotencyKey() }
+            const { key } = refundIntent.current
 
             const ok = await act(
               () =>
-                postItem(index, {
-                  id: id(),
-                  kind: '退款',
-                  amount,
-                  account: '',
-                  category: e.category,
-                  title: e.title + '退款',
-                  origin: e.id,
-                  time,
-                  paid,
-                  source: '手记',
-                }),
+                postItem(
+                  index,
+                  {
+                    id: id(),
+                    kind: '退款',
+                    amount,
+                    account: '',
+                    category: e.category,
+                    title: e.title + '退款',
+                    origin: e.id,
+                    time,
+                    paid,
+                    source: '手记',
+                  },
+                  { key },
+                ),
               '已记录退款',
             )
             if (ok) close()
@@ -301,11 +359,15 @@ export function Detail({ id: entryId }: { id: string }) {
         <div className="card">
           <Info label="账本">{book.name}</Info>
           {e.category && <Info label="分类">{e.category}</Info>}
-          {shared ? (
+          {shared && e.kind === '收入' ? (
+            <Info label="共同收入">{money(e.amount)} · 不参与分摊</Info>
+          ) : shared && (e.paid === undefined || e.share === undefined) ? (
+            <small>这笔历史流水未记录分摊明细。</small>
+          ) : shared ? (
             <>
               <Info label={isBack(e) ? '我收到退款' : '我实付'}>{money(e.paid!)}</Info>
               <Info label={isBack(e) ? '我的应担冲回' : '我承担'}>{money(e.share!)}</Info>
-              <Info label="对方承担">{money(e.amount - e.share!)}</Info>
+              <Info label={isBack(e) ? '对方的应担冲回' : '对方承担'}>{money(e.amount - e.share!)}</Info>
               <Info label={together(book).net >= 0 ? '整本应收' : '整本应付'}>
                 {money(Math.abs(together(book).net))}
               </Info>
@@ -330,8 +392,16 @@ export function Detail({ id: entryId }: { id: string }) {
             流水编号 {e.id} · {e.source || '手记'}
           </small>
         </div>
+        {related === null && <small>跨月关联流水暂时无法读取</small>}
         {linked.map((x) => (
-          <button key={x.id} className="link" onClick={() => open({ kind: 'detail', id: x.id })}>
+          <button
+            key={x.id}
+            className="link"
+            onClick={() => {
+              setMonth(x.time.slice(0, 7))
+              open({ kind: 'detail', id: x.id })
+            }}
+          >
             关联 · {x.title} {money(x.amount)}
           </button>
         ))}

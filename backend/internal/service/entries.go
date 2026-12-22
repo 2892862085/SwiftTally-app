@@ -33,10 +33,11 @@ type EntryInput struct {
 	NewCategory *NewCategory `json:"new_category,omitempty"`
 
 	// 普通收支
-	AccountID     string    `json:"account_id,omitempty"`
-	ClaimMinor    int64     `json:"claim_minor,omitempty"`
-	OutsideBudget bool      `json:"outside_budget,omitempty"`
-	GoalUses      []GoalUse `json:"goal_uses,omitempty"`
+	AccountID     string      `json:"account_id,omitempty"`
+	ClaimMinor    int64       `json:"claim_minor,omitempty"`
+	OutsideBudget bool        `json:"outside_budget,omitempty"`
+	GoalUses      []GoalUse   `json:"goal_uses,omitempty"`
+	Planner       *PlannerRef `json:"planner,omitempty"`
 
 	// 转账
 	FromAccountID string `json:"from_account_id,omitempty"`
@@ -164,6 +165,11 @@ func (l *Ledger) PostEntry(ctx context.Context, c Context, in EntryInput,
 		_ = tx.FailIdempotency(ctx, idempotencyScope)
 		return nil, appErr
 	}
+	if in.Planner != nil {
+		if issue := linkPlanner(ctx, tx, c, in, receipt.ID, occurredAt); issue != nil {
+			return nil, issue
+		}
+	}
 
 	// 递增账本序号、写审计与变更
 	seq, err := tx.NextBookSeq(ctx)
@@ -285,16 +291,6 @@ func (l *Ledger) postSpendOrEarn(ctx context.Context, tx *store.Tx, c Context,
 		}
 	}
 
-	// 共同本：校验分摊合计
-	var splits []SplitInput
-	if c.IsPair() {
-		var appErr *domain.AppError
-		splits, appErr = validateSplits(c, in)
-		if appErr != nil {
-			return nil, appErr
-		}
-	}
-
 	if created {
 		if _, err := tx.Exec(ctx, "UPDATE categories SET automatic=true,icon='builtin:paw' WHERE id=?", catID); err != nil {
 			return nil, domain.NewError(domain.CodeTemporary, "设置分类失败")
@@ -364,19 +360,8 @@ func (l *Ledger) postSpendOrEarn(ctx context.Context, tx *store.Tx, c Context,
 	}
 
 	// 分摊
-	for _, s := range splits {
-		memberID, appErr := resolveMemberID(ctx, tx, c.BookID, s.MemberID)
-		if appErr != nil {
-			return nil, domain.ErrValidation("分摊成员不在本账本中").
-				WithField("/splits", "MEMBER_UNKNOWN", "member_id 不属于该账本")
-		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO splits (id, book_id, revision_id, member_id, paid_minor, share_minor)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
-			store.NewID("spl"), c.BookID, revID, memberID, s.PaidMinor, s.ShareMinor); err != nil {
-			log.Printf("[entry] 写分摊失败 book=%s rev=%s member=%s: %v", c.BookID, revID, s.MemberID, err)
-			return nil, domain.NewError(domain.CodeTemporary, "写分摊失败")
-		}
+	if issue := WriteSplits(ctx, tx, c, revID, in); issue != nil {
+		return nil, issue
 	}
 
 	// 净消费：支出 +amount，收入不计消费
@@ -397,6 +382,81 @@ func (l *Ledger) postSpendOrEarn(ctx context.Context, tx *store.Tx, c Context,
 		ID: entryID, Status: "posted", Version: 1,
 		Impact: impact, CategoryID: catID, CategoryCreated: created,
 	}, nil
+}
+
+// WriteSplits 在新增和更正时写入同一套分摊，避免更正计划支出后丢失应担。
+func WriteSplits(ctx context.Context, tx *store.Tx, c Context, revID string, in EntryInput) *domain.AppError {
+	// 共同收入只计收支，不影响结算。旧客户端附带的分摊仍可保存。
+	if !c.IsPair() || (in.Kind != "expense" && len(in.Splits) == 0) {
+		return nil
+	}
+	splits, issue := validateSplits(c, in)
+	if issue != nil {
+		return issue
+	}
+	bookID := c.BookID
+	var first string
+	for _, s := range splits {
+		memberID, appErr := resolveMemberID(ctx, tx, bookID, s.MemberID)
+		if appErr != nil {
+			return domain.ErrValidation("分摊成员不在本账本中").
+				WithField("/splits", "MEMBER_UNKNOWN", "member_id 不属于该账本")
+		}
+		if memberID == first {
+			return domain.ErrValidation("分摊成员不能重复")
+		}
+		first = memberID
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO splits (id, book_id, revision_id, member_id, paid_minor, share_minor)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			store.NewID("spl"), bookID, revID, memberID, s.PaidMinor, s.ShareMinor); err != nil {
+			log.Printf("[entry] 写分摊失败 book=%s rev=%s member=%s: %v", bookID, revID, s.MemberID, err)
+			return domain.NewError(domain.CodeTemporary, "写分摊失败")
+		}
+	}
+	return nil
+}
+
+// WriteRefundSplits 按原单累计应担冲回，避免连续退几分钱时的舍入误差。
+// member_totals 按有符号的实付、应担汇总，退款写负数；展示给客户端时仍为正数。
+func WriteRefundSplits(ctx context.Context, tx *store.Tx, bookID, entryID, revID, receiver string, amount, refunded int64) *domain.AppError {
+	member, issue := resolveMemberID(ctx, tx, bookID, receiver)
+	if issue != nil {
+		return domain.ErrValidation("请选择共同退款的收款人")
+	}
+	// PostgreSQL numeric 避免大额分摊时两个分值相乘溢出。尾差优先给原付款人。
+	var first, second string
+	var share int64
+	err := tx.QueryRow(ctx, `SELECT a.member_id, b.member_id,
+        div(2 * ?::numeric * a.share_minor + v.amount_minor, 2 * v.amount_minor)::bigint + COALESCE((
+            SELECT sum(s.share_minor) FROM entries child
+            JOIN entry_revisions r ON (r.book_id,r.entry_id,r.revision)=(child.book_id,child.id,child.current_version)
+            JOIN splits s ON s.book_id=r.book_id AND s.revision_id=r.id AND s.member_id=a.member_id
+            WHERE child.book_id=e.book_id AND child.origin_id=e.id AND child.status='posted' AND child.kind='refund'
+        ),0)
+        FROM entries e JOIN entry_revisions v ON (v.book_id,v.entry_id,v.revision)=(e.book_id,e.id,e.current_version)
+        JOIN splits a ON a.book_id=e.book_id AND a.revision_id=v.id
+        JOIN splits b ON b.book_id=e.book_id AND b.revision_id=v.id AND b.member_id<>a.member_id
+        WHERE e.book_id=? AND e.id=? ORDER BY a.paid_minor DESC,a.member_id LIMIT 1`,
+		amount+refunded, bookID, entryID).Scan(&first, &second, &share)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && member != first && member != second) {
+		return domain.ErrValidation("请核对原单分摊和收款人")
+	}
+	if err != nil {
+		return domain.NewError(domain.CodeTemporary, "读取原单分摊失败")
+	}
+	share = min(amount, max(0, share))
+	paid := int64(0)
+	if member == first {
+		paid = amount
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO splits (id,book_id,revision_id,member_id,paid_minor,share_minor)
+        VALUES (?,?,?,?,?,?), (?,?,?,?,?,?)`,
+		store.NewID("spl"), bookID, revID, first, -paid, -share,
+		store.NewID("spl"), bookID, revID, second, paid-amount, share-amount); err != nil {
+		return domain.NewError(domain.CodeTemporary, "写入退款分摊失败")
+	}
+	return nil
 }
 
 // postTransfer 处理普通账户间转账。
@@ -733,6 +793,9 @@ func validateSplits(c Context, in EntryInput) ([]SplitInput, *domain.AppError) {
 		if s.PaidMinor < 0 || s.ShareMinor < 0 {
 			return nil, domain.NewError(domain.CodeSplitMismatch, "分摊金额不能为负").
 				WithField("/splits", "NEGATIVE", "实付与应担须为非负")
+		}
+		if s.PaidMinor > in.AmountMinor || s.ShareMinor > in.AmountMinor {
+			return nil, domain.NewError(domain.CodeSplitMismatch, "个人实付或应担超过总额")
 		}
 		paidSum += s.PaidMinor
 		shareSum += s.ShareMinor

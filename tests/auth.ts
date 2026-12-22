@@ -11,9 +11,10 @@ export async function fillCredentials(page: Page, values: ReturnType<typeof cred
   await page.getByLabel('密码', { exact: true }).fill(values.password)
 }
 
-export async function register(page: Page, values = credentials()) {
+export async function register(page: Page, values = credentials(), displayName?: string) {
   await page.getByRole('button', { name: '注册账号' }).click()
   await fillCredentials(page, values)
+  if (displayName) await page.getByLabel('用户名').fill(displayName)
   await page.getByLabel('确认密码').fill(values.password)
   await page.getByRole('button', { name: '注册', exact: true }).click()
   await expect(page.locator('.shell')).toBeVisible({ timeout: 15000 })

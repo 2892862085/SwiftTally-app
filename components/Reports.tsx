@@ -1,7 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ArrowRight, CaretRight, WechatLogo } from '@phosphor-icons/react'
 import {
-  active,
   anchor,
   balance,
   cents,
@@ -11,7 +10,6 @@ import {
   free,
   monthOf,
   monthShift,
-  movement,
   occurrences,
   pad,
   raw,
@@ -112,11 +110,24 @@ export function AccountEditor({ account: a }: { account?: Account }) {
   const { book, close, money, now, index, act } = useApp()
   const [cut, setCut] = useState(now),
     [num, setNum] = useState('')
-  const change = sum(
-    active(book).filter((e) => e.time <= cut),
-    (e) => movement(e, a?.name || ''),
-  )
-  const n = a ? balance(book, a.name, cut) : null
+  const [snapshot, setSnapshot] = useState<{ cut: string; change?: number }>()
+  useEffect(() => {
+    if (!a || !cut) return
+    let live = true
+    api.accounts
+      .get(index.bookId, index.accountId[a.name], toApiTime(cut))
+      .then((result) => {
+        if (live) setSnapshot({ cut, change: result.movement_minor })
+      })
+      .catch(() => {
+        if (live) setSnapshot({ cut })
+      })
+    return () => {
+      live = false
+    }
+  }, [index, a, cut])
+  const change = snapshot?.cut === cut ? snapshot.change : undefined
+  const n = a && a.opening !== null && change !== undefined ? a.opening + change : null
   return (
     <Modal title={a ? a.name + ' · 对账' : '添加账户'}>
       <Form
@@ -161,13 +172,20 @@ export function AccountEditor({ account: a }: { account?: Account }) {
           )
           if (ok) close()
         }}
+        disabled={!!a && change === undefined}
         submit={a ? '确认调整期初余额' : '保存账户'}
       >
         {a ? (
           <>
             <DateField label="截止时间" withTime value={cut} max={now} onChange={setCut} />
             <Info label="期初余额">{a.opening === null ? '待补' : money(a.opening)}</Info>
-            <Info label="累计变动">{money(change)}</Info>
+            <Info label="累计变动">
+              {change === undefined
+                ? snapshot?.cut === cut
+                  ? '读取失败，请重试'
+                  : '计算中…'
+                : money(change)}
+            </Info>
             <Info label="推算余额">{n === null ? '未知' : money(n)}</Info>
           </>
         ) : (
@@ -604,27 +622,44 @@ function SavingsWhatIf() {
   )
 }
 export function Insights() {
-  const { report: r, book, go, month, today, money, hidden } = useApp()
+  const { report: r, book, go, month, today, money, hidden, index } = useApp()
   const prev = monthShift(month, -1),
     end = Math.min(days(prev), month === monthOf(today) ? +today.slice(-2) : days(month))
-  const same = (m: string) => active(book).filter((e) => e.time.startsWith(m) && +e.time.slice(8, 10) <= end)
-  const before = same(prev),
-    current = same(month)
-  const cats = Array.from(new Set([...r.rows, ...before].filter(cost).map((e) => e.category)))
-    .map((name) => {
-      const match = (rows: typeof before) =>
-        sum(
-          rows.filter((e) => e.category === name),
-          cost,
-        )
-      return {
-        name,
-        amount: match(r.rows),
-        change: match(current) - match(before),
-        count: r.rows.filter((e) => e.category === name && cost(e)).length,
-      }
-    })
-    .sort((a, b) => b.amount - a.amount)
+  // 只在查看分析时取上月同区间的分类合计。
+  const [comparison, setComparison] = useState<api.Report | null>()
+  useEffect(() => {
+    let live = true
+    setComparison(undefined)
+    api.planning
+      .report(index.bookId, { from: prev + '-01', to: shiftDay(prev + '-01', end), group_by: 'category' })
+      .then((data) => {
+        if (live) setComparison(data)
+      })
+      .catch(() => {
+        if (live) setComparison(null)
+      })
+    return () => {
+      live = false
+    }
+  }, [index, prev, end])
+  const before = new Map<string, number>()
+  for (const g of comparison?.groups || []) {
+    const name = g.key ? g.label : ''
+    before.set(name, (before.get(name) || 0) + api.minor(g.net_expense_minor))
+  }
+  const totals = new Map<string, { name: string; amount: number; change: number; count: number }>()
+  for (const [name, v] of before) totals.set(name, { name, amount: 0, change: -v, count: 0 })
+  for (const row of r.rows) {
+    const value = cost(row)
+    if (!value) continue
+    const name = row.category
+    const cat = totals.get(name) ?? { name, amount: 0, change: 0, count: 0 }
+    cat.amount += value
+    if (+row.time.slice(8, 10) <= end) cat.change += value
+    cat.count++
+    totals.set(name, cat)
+  }
+  const cats = Array.from(totals.values()).sort((a, b) => b.amount - a.amount)
   const total = sum(cats, (c) => Math.max(0, c.amount))
   return (
     <div className="stack">
@@ -638,7 +673,7 @@ export function Insights() {
           <h2 className="mt-2">{money(book.shared ? r.spent : r.earned - r.spent)}</h2>
         </div>
         <div>
-          {!book.shared && <Info label="收入">{money(r.earned)}</Info>}
+          <Info label={book.shared ? '共同收入' : '收入'}>{money(r.earned)}</Info>
           <Info label="毛支出">
             {money(
               sum(
@@ -694,7 +729,13 @@ export function Insights() {
       <section className="card stack">
         <h2>钱花在哪</h2>
         <small>
-          {before.length ? '对比上月 1–' + end + ' 日的同区间支出' : '上月同区间暂无记录，暂不比较'}
+          {comparison === undefined
+            ? '正在读取上月数据…'
+            : comparison === null
+              ? '上月对比暂时不可用'
+              : before.size
+                ? '对比上月 1–' + end + ' 日的同区间支出'
+                : '上月同区间暂无记录，暂不比较'}
         </small>
         {cats.map((c) => (
           <button key={c.name} onClick={() => go('entries', { category: c.name })}>
@@ -708,7 +749,7 @@ export function Insights() {
               </span>
             </div>
             <Bar value={c.amount} total={total} />
-            {!!before.length && (
+            {!!before.size && (
               <small className="block text-left mt-1">
                 {c.change > 0 ? '增加' : c.change < 0 ? '减少' : '持平'} {money(Math.abs(c.change))}
               </small>

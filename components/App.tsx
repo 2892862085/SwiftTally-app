@@ -1,8 +1,10 @@
 ﻿'use client'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import dynamic from 'next/dynamic'
 import {
   Bell,
   BookOpenText,
+  Calculator,
   CalendarHeart,
   CaretDown,
   CaretLeft,
@@ -15,10 +17,12 @@ import {
   FileArrowUp,
   GearSix,
   Heart,
+  HeartStraight,
   House,
   LockSimple,
   PawPrint,
   Plus,
+  HourglassMedium,
   Sparkle,
   Target,
   Users,
@@ -29,7 +33,7 @@ import { type Scope, type Space } from '@/lib/data'
 import { MonthGrid } from './Calendar'
 import { fmt, monthOf, monthShift, shanghai, summary, type Plan } from '@/lib/ledger'
 import * as api from '@/lib/api'
-import { loadBook } from '@/lib/remote'
+import { loadBook, type LoadedBook } from '@/lib/remote'
 import { draftKey, PanelError, useApp, Workspace, type Page, type Panel, type NavOptions } from './context'
 import { Cat, SleepingCat } from './Art'
 import { Modal } from './UI'
@@ -55,6 +59,10 @@ const pages = {
   inbox: Inbox,
   settings: Settings,
   together: Together,
+  calendar: dynamic(() => import('./PairCalendar'), { loading: Loading }),
+  wishes: dynamic(() => import('./Wishes'), { loading: Loading }),
+  salary: dynamic(() => import('./Salary'), { loading: Loading }),
+  cooling: dynamic(() => import('./Cooling'), { loading: Loading }),
 }
 const labels: Record<Page, string> = {
   home: '首页',
@@ -67,6 +75,16 @@ const labels: Record<Page, string> = {
   inbox: '消息中心',
   settings: '设置',
   together: '情侣账本',
+  calendar: '情侣日历',
+  wishes: '约会心愿池',
+  salary: '薪资计算器',
+  cooling: '消费冷静期',
+}
+const plannerScope: Partial<Record<Page, Scope>> = {
+  calendar: 'pair',
+  wishes: 'pair',
+  salary: 'personal',
+  cooling: 'personal',
 }
 const nav: [Page, typeof House][] = [
   ['home', House],
@@ -82,13 +100,15 @@ function readRoute(bookKey: string) {
   const page: Page = p && Object.hasOwn(pages, p) ? (p as Page) : 'home'
   return {
     page,
-    scope: (prefix === 'b'
-      ? key === 'pair'
-        ? 'pair'
-        : 'personal'
-      : sessionStorage.getItem(bookKey) === 'pair'
-        ? 'pair'
-        : 'personal') as Scope,
+    scope:
+      plannerScope[page] ??
+      ((prefix === 'b'
+        ? key === 'pair'
+          ? 'pair'
+          : 'personal'
+        : sessionStorage.getItem(bookKey) === 'pair'
+          ? 'pair'
+          : 'personal') as Scope),
     newEntry: p === 'new',
   }
 }
@@ -160,7 +180,6 @@ export default function App() {
   )
 }
 
-type LoadedBook = Awaited<ReturnType<typeof loadBook>>
 type Books = { personal: LoadedBook; pair?: LoadedBook }
 
 function Account({ session, onLogout }: { session: api.Session; onLogout: () => void }) {
@@ -185,12 +204,19 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
   const hidden = settings?.hide_amounts ?? true
   const bookKey = 'swift:book:' + user.id
   const decorationsKey = 'swift:decorations:' + user.id
+  const [monthError, setMonthError] = useState('')
+  const [retry, setRetry] = useState(0)
   const monthRef = useRef(month)
+  const returnMonth = useRef<string | null>(null)
   monthRef.current = month
 
   const close = useCallback(() => {
     setProblem('')
     setPanel(null)
+    if (returnMonth.current) {
+      setMonth(returnMonth.current)
+      returnMonth.current = null
+    }
     if (location.pathname.endsWith('/new')) history.replaceState({}, '', '/b/' + scope)
   }, [scope])
   function open(p: Panel) {
@@ -206,11 +232,14 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
       return
     }
     setProblem('')
+    // 关联流水可能次月才到账或提前付款；关闭详情后仍留在原来的试算或约会月份。
+    if (p.kind === 'detail' && plannerScope[page]) returnMonth.current ??= month
     setPanel(p)
   }
   const notify = (message: string) => setToast(message)
   function go(next: Page, opts: NavOptions = {}) {
-    const target = opts.scope || scope
+    returnMonth.current = null
+    const target = plannerScope[next] || opts.scope || scope
     const url = ['settings', 'inbox'].includes(next)
       ? '/' + next
       : '/b/' + target + (next === 'home' ? '' : '/' + next)
@@ -226,6 +255,7 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
     window.scrollTo(0, 0)
   }
   const route = useCallback(() => {
+    returnMonth.current = null
     const r = readRoute(bookKey)
     setPage(r.page)
     setKey(r.scope)
@@ -246,8 +276,15 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
         if (signal?.aborted) return
         const pairBook = list.items.find((b) => b.kind === 'pair')
         const [personal, pair] = await Promise.all([
-          loadBook(session.default_book_id, targetMonth, user.id),
-          pairBook && loadBook(pairBook.id, targetMonth, user.id),
+          loadBook(
+            session.default_book_id,
+            targetMonth,
+            user.id,
+            undefined,
+            signal,
+            list.items.find((b) => b.id === session.default_book_id),
+          ),
+          pairBook && loadBook(pairBook.id, targetMonth, user.id, undefined, signal, pairBook),
         ])
         if (signal?.aborted) return
         setBooks({ personal, pair })
@@ -273,6 +310,63 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
       window.removeEventListener('popstate', route)
     }
   }, [decorationsKey, refreshBooks, route])
+
+  // 切月只加载正在查看的账本，快速切换时丢弃已经过期的响应。
+  useEffect(() => {
+    if (!current || current.month === month) return
+    const controller = new AbortController()
+    setMonthError('')
+    loadBook(current.index.bookId, month, user.id, undefined, controller.signal)
+      .then((updated) => {
+        if (!controller.signal.aborted)
+          setBooks((prev) => (prev?.[scope] === current ? { ...prev, [scope]: updated } : prev))
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) setMonthError(api.isApiError(err) ? err.message : '本月流水加载失败')
+      })
+    return () => controller.abort()
+  }, [current, month, scope, user.id, retry])
+
+  const syncCurrent = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!current || current.month !== month) return
+      const meta = await api.books.get(current.index.bookId)
+      if (
+        signal?.aborted ||
+        (meta.book_seq === current.index.bookSeq && meta.version === current.index.bookVersion)
+      )
+        return
+      const updated = await loadBook(meta.id, month, user.id, current, signal, meta)
+      if (!signal?.aborted)
+        setBooks((prev) => (prev?.[scope] === current ? { ...prev, [scope]: updated } : prev))
+    },
+    [current, month, scope, user.id],
+  )
+
+  // 当前月在前台检查序号。历史月份和正在编辑的表单不做后台刷新。
+  useEffect(() => {
+    if (!current || current.month !== month || month !== monthOf(today) || panel) return
+    const controller = new AbortController()
+    let busy = false
+    async function sync() {
+      if (document.hidden || busy || !current) return
+      busy = true
+      try {
+        await syncCurrent(controller.signal)
+      } catch {
+        // 短暂断网保留上次完整快照，下次仍从同一序号重试。
+      } finally {
+        busy = false
+      }
+    }
+    const timer = setInterval(sync, 30000)
+    document.addEventListener('visibilitychange', sync)
+    return () => {
+      controller.abort()
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', sync)
+    }
+  }, [current, month, panel, syncCurrent, today])
 
   async function logout() {
     try {
@@ -324,8 +418,18 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
     // 已成功写入时，刷新失败也不能让用户再次提交同一笔交易。
     try {
       const id = current.index.bookId
-      const updated = await loadBook(id, monthRef.current, user.id)
-      setBooks((prev) => prev && { ...prev, [scope]: updated })
+      const updated = await loadBook(id, monthRef.current, user.id, current)
+      setBooks((prev) => {
+        const previous = prev?.[scope]
+        if (
+          !prev ||
+          !previous ||
+          previous.index.bookId !== id ||
+          previous.index.bookSeq > updated.index.bookSeq
+        )
+          return prev
+        return { ...prev, [scope]: updated }
+      })
       setProblem('')
       setToast(typeof result === 'string' ? result : message)
     } catch {
@@ -360,7 +464,13 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
     return () => window.removeEventListener('keydown', keys)
   }, [panel, page, book, hidden])
 
-  if (!books || !current || !book || !settings) {
+  const monthly = useMemo(() => book && summary(book, month, today), [book, month, today])
+  const viewedBook = useMemo(
+    () => book && { ...book, goals: book.goals.map((g) => (plans[g.id] ? { ...g, plan: plans[g.id] } : g)) },
+    [book, plans],
+  )
+
+  if (!books || !current || !book || !settings || !monthly || !viewedBook) {
     if (!problem) return <Loading />
     return (
       <main className="start">
@@ -392,19 +502,22 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
     reminders: settings.notify,
     payday: 10,
   }
-  const report = summary(book, month, today)
+  const report = { ...monthly }
+  const loadingMonth = current.month !== month
   const budgetView = current.budget
   if (budgetView?.month === month && scope === 'personal') {
     const limit = api.minor(budgetView.limit_minor)
     if (limit > 0) {
       report.budget = { total: limit, limits: report.budget?.limits || {} }
-      report.remaining = api.minor(budgetView.remaining_minor)
       report.daily = api.minor(budgetView.daily_minor)
       report.reserved = api.minor(budgetView.pending_minor)
       report.spent = api.minor(budgetView.spent_minor ?? budgetView.used_minor)
+      // API 的 remaining_minor 已扣待缴；本地 summary 和预算、冷静期页面约定分开显示。
+      report.remaining = limit - report.spent
     }
   }
-  const Current = pages[page]
+  const planning = plannerScope[page] === scope
+  const Current = plannerScope[page] === 'pair' && !book.shared ? Together : pages[page]
   const message = problem && (
     <button onClick={() => setProblem('')} className="error w-full" role="alert">
       {problem} ×
@@ -418,7 +531,7 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
       value={{
         space,
         scope,
-        book: { ...book, goals: book.goals.map((g) => (plans[g.id] ? { ...g, plan: plans[g.id] } : g)) },
+        book: viewedBook,
         savePlan: (id, plan) => setPlans((prev) => ({ ...prev, [id]: plan })),
         today,
         now: clock,
@@ -451,6 +564,7 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
         },
         act,
         refreshBooks,
+        syncCurrent,
         logout,
       }}
     >
@@ -460,13 +574,24 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
           <Header />
           {!panel && message}
           {book.archived && <p className="notice">已归档 · 此共同本仅供查看</p>}
-          <div className="layout">
+          {loadingMonth &&
+            (monthError ? (
+              <button className="error w-full" onClick={() => setRetry((i) => i + 1)}>
+                {monthError} · 重试
+              </button>
+            ) : (
+              <p role="status">正在读取 {month} 流水…</p>
+            ))}
+          <div
+            className={planning ? 'planningLayout' : 'layout'}
+            style={loadingMonth ? { display: 'none' } : undefined}
+          >
             <div className="min-w-0">{content}</div>
-            <Rail />
+            {!planning && <Rail />}
           </div>
         </main>
       </div>
-      {panel && (
+      {panel && !(loadingMonth && panel.kind === 'detail') && (
         <div className="dialogLayer">
           <PanelError.Provider value={message}>
             {book.archived && panel.kind === 'new' ? (
@@ -539,6 +664,17 @@ function Navigation() {
         {add}
         <nav className="stack">{links.map(button)}</nav>
         <div className="divider" />
+        {book.shared ? (
+          <>
+            {button(['calendar', CalendarHeart])}
+            {button(['wishes', HeartStraight])}
+          </>
+        ) : (
+          <>
+            {button(['salary', Calculator])}
+            {button(['cooling', HourglassMedium])}
+          </>
+        )}
         {button(['together', Heart])}
         {space.assistant && button(['assistant', Sparkle])}
         {!book.shared && (
@@ -668,9 +804,14 @@ function PanelContent({ p }: { p: Panel }) {
                 ),
             )}
             {!space.pair && (
-              <button className="soft" onClick={() => open({ kind: 'createPair' })}>
-                新建情侣本
-              </button>
+              <>
+                <button className="soft" onClick={() => open({ kind: 'createPair' })}>
+                  新建情侣本
+                </button>
+                <button className="link" onClick={() => open({ kind: 'joinPair' })}>
+                  用邀请码加入情侣本
+                </button>
+              </>
             )}
           </div>
         </Modal>

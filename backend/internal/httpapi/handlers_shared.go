@@ -31,102 +31,52 @@ func (s *Server) getBalances(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 取成员（一并带上用户身份 id，前端据此判断哪一行是「我」）
-	memberRows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT m.id, m.user_id, u.display_name FROM members m
-		   JOIN users u ON u.id = m.user_id
-		  WHERE m.book_id = ? AND m.state = 'active'
-		  ORDER BY m.joined_at, m.id`), c.BookID)
+	// 同一快照读取分摊、双方已确认的结算与版本号，避免并发记账时返回错位的结算依据。
+	rows, err := s.DB.QueryContext(r.Context(), `WITH confirmed AS (
+    SELECT from_member, to_member, amount_minor FROM settlements
+    WHERE book_id=$1 AND state='confirmed'
+ )
+ SELECT m.id, m.user_id, u.display_name, COALESCE(t.paid_minor,0), COALESCE(t.share_minor,0),
+    COALESCE((SELECT sum(amount_minor) FROM confirmed WHERE from_member=m.id),0),
+    COALESCE((SELECT sum(amount_minor) FROM confirmed WHERE to_member=m.id),0),
+    b.change_seq, (SELECT COALESCE(sum(net_minor),0) FROM daily_expenses WHERE book_id=$1),
+    EXISTS(SELECT 1 FROM entries WHERE book_id=$1 AND (disputed OR status='disputed') AND status<>'voided')
+ FROM members m JOIN users u ON u.id=m.user_id JOIN books b ON b.id=m.book_id
+ LEFT JOIN member_totals t ON t.book_id=m.book_id AND t.member_id=m.id
+ WHERE m.book_id=$1 AND m.state='active' ORDER BY m.joined_at, m.id`, c.BookID)
 	if err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "读取成员失败"))
-		return
-	}
-	defer memberRows.Close()
-	type memberInfo struct {
-		id, userID, name string
-	}
-	members := []memberInfo{}
-	for memberRows.Next() {
-		var m memberInfo
-		if err := memberRows.Scan(&m.id, &m.userID, &m.name); err == nil {
-			members = append(members, m)
-		}
-	}
-	if len(members) != 2 {
-		writeError(w, r, domain.ErrScopeDenied("共同本须有两位有效成员"))
-		return
-	}
-
-	// 净垫付与净应担：仅共同本当前有效分摊、退款
-	paid := map[string]int64{}
-	share := map[string]int64{}
-	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT sp.member_id,
-		        SUM(sp.paid_minor) AS paid,
-		        SUM(sp.share_minor) AS share
-		   FROM splits sp
-		   JOIN entry_revisions r ON r.id = sp.revision_id
-		   JOIN entries e ON e.id = r.entry_id AND e.book_id = r.book_id
-		  WHERE sp.book_id = ? AND e.status = 'posted' AND e.disputed = false
-		    AND r.revision = e.current_version
-		    AND e.kind IN ('expense', 'refund')
-		  GROUP BY sp.member_id`), c.BookID)
-	if err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "计算往来失败"))
+		writeError(w, r, unavailable())
 		return
 	}
 	defer rows.Close()
+	var total, bookSeq, totalExpense int64
+	var disputed bool
+	balances := make([]map[string]any, 0, 2)
 	for rows.Next() {
-		var memberID string
-		var p, sh int64
-		if err := rows.Scan(&memberID, &p, &sh); err == nil {
-			paid[memberID] += p
-			share[memberID] += sh
+		var id, userID, name string
+		var paid, share, sent, received int64
+		if err := rows.Scan(&id, &userID, &name, &paid, &share, &sent, &received, &bookSeq, &totalExpense, &disputed); err != nil {
+			writeError(w, r, unavailable())
+			return
 		}
-	}
-
-	// 已确认结算：转出减收款
-	sent := map[string]int64{}
-	received := map[string]int64{}
-	srows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT from_member, to_member, amount_minor FROM settlements
-		  WHERE book_id = ? AND state = 'confirmed'`), c.BookID)
-	if err == nil {
-		defer srows.Close()
-		for srows.Next() {
-			var from, to string
-			var amount int64
-			if err := srows.Scan(&from, &to, &amount); err == nil {
-				sent[from] += amount
-				received[to] += amount
-			}
-		}
-	}
-
-	// 每人净额 = 净垫付 − 净应担 + 已确认转出 − 已确认收到
-	// 转出结算减少我的净应收（把负数拉回 0），收款结算减少我的净应收（把正数拉回 0）。
-	balances := []map[string]any{}
-	var total int64
-	for _, m := range members {
-		net := paid[m.id] - share[m.id] + sent[m.id] - received[m.id]
+		net := paid - share + sent - received
 		total += net
 		balances = append(balances, map[string]any{
-			"member_id":         m.id,
-			"user_id":           m.userID,
-			"member_name":       m.name,
-			"paid_minor":        paid[m.id],
-			"share_minor":       share[m.id],
-			"settled_out_minor": sent[m.id],
-			"settled_in_minor":  received[m.id],
-			"net_minor":         net,
+			"member_id": id, "user_id": userID, "member_name": name,
+			"paid_minor": paid, "share_minor": share,
+			"settled_out_minor": sent, "settled_in_minor": received, "net_minor": net,
 		})
 	}
-
-	var bookSeq int64
-	_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT change_seq FROM books WHERE id = ?`), c.BookID).Scan(&bookSeq)
-
+	if rows.Err() != nil {
+		writeError(w, r, unavailable())
+		return
+	}
+	if len(balances) != 2 {
+		writeError(w, r, domain.ErrScopeDenied("共同本须有两位有效成员"))
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"net_expense_minor": totalExpense, "has_dispute": disputed,
 		"balances":  balances,
 		"basis_seq": bookSeq,
 		"sum_minor": total, // 恒为 0
@@ -168,7 +118,7 @@ func (s *Server) raiseDispute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
+	tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
 	if txErr != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
 		return
@@ -210,6 +160,10 @@ func (s *Server) raiseDispute(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "暂停结算失败"))
 		return
 	}
+	if err := tx.RecordChange(r.Context(), "entry", entryID, "disputed"); err != nil {
+		writeError(w, r, unavailable())
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "提交失败"))
 		return
@@ -249,7 +203,7 @@ func (s *Server) resolveDispute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
+	tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
 	if txErr != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
 		return
@@ -292,6 +246,10 @@ func (s *Server) resolveDispute(w http.ResponseWriter, r *http.Request) {
 		`UPDATE entries SET disputed = false WHERE book_id = ? AND id = ?`,
 		c.BookID, entryID); err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "解除争议标记失败"))
+		return
+	}
+	if err := tx.RecordChange(r.Context(), "entry", entryID, "resolved"); err != nil {
+		writeError(w, r, unavailable())
 		return
 	}
 	if err := tx.Commit(); err != nil {
@@ -504,14 +462,7 @@ func (s *Server) proposeSettlement(w http.ResponseWriter, r *http.Request) {
 // currentPayable 返回当前应付方、应收方与应付金额。
 func (s *Server) currentPayable(r *http.Request, tx *store.Tx, c service.Context) (string, string, int64, *domain.AppError) {
 	rows, err := tx.Query(r.Context(),
-		`SELECT sp.member_id, SUM(sp.paid_minor) - SUM(sp.share_minor)
-		   FROM splits sp
-		   JOIN entry_revisions rv ON rv.id = sp.revision_id
-		   JOIN entries e ON e.id = rv.entry_id AND e.book_id = rv.book_id
-		  WHERE sp.book_id = ? AND e.status = 'posted' AND e.disputed = false
-		    AND rv.revision = e.current_version
-		    AND e.kind IN ('expense', 'refund')
-		  GROUP BY sp.member_id`, c.BookID)
+		`SELECT member_id, paid_minor - share_minor FROM member_totals WHERE book_id = ?`, c.BookID)
 	if err != nil {
 		return "", "", 0, domain.NewError(domain.CodeTemporary, "计算往来失败")
 	}

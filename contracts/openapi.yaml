@@ -1504,6 +1504,12 @@ paths:
           pattern: ^[A-Za-z0-9_-]+$
         required: true
         description: 路径参数，account_id
+      - name: at
+        in: query
+        schema:
+          type: string
+          format: date-time
+        description: 可选对账截止时间，含该时刻。累计变动与普通账户余额按此时刻计算。
       responses:
         '200':
           description: 请求成功，返回 Account
@@ -1895,6 +1901,17 @@ paths:
           pattern: ^[A-Za-z0-9_-]+$
         required: false
         description: 筛选条件 goal_id
+      - name: changed_after
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+        description: 上次读取前的 book_seq。返回之后变更的流水当前版本及受影响的原单和手续费。合并增量时使用 status=all 且不设日期范围。超过 500 次变更、日志不完整或分类合并时返回 409 CURSOR_EXPIRED，需按月重读。
+      - name: related_to
+        in: query
+        schema:
+          type: string
+        description: 按流水 ID 查询本笔、原单与直接关联的后续流水，可跨月。
       - name: status
         in: query
         schema:
@@ -1903,16 +1920,17 @@ paths:
           - posted
           - voided
           - disputed
+          - all
         required: false
-        description: 筛选条件 status
+        description: 默认 posted，all 同时包含 posted、voided 和 disputed。
       - name: limit
         in: query
         schema:
           type: integer
           minimum: 1
-          maximum: 100
+          maximum: 500
         required: false
-        description: 每页条数，默认 30，最多 100
+        description: 每页条数，默认 30，最多 500
       - name: cursor
         in: query
         schema:
@@ -1936,6 +1954,8 @@ paths:
           $ref: '#/components/responses/E403'
         '404':
           $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
         '422':
           $ref: '#/components/responses/E422'
         '429':
@@ -4251,6 +4271,118 @@ paths:
           $ref: '#/components/responses/E503'
       x-error-codes:
         STALE_PREVIEW: 409
+  /api/v1/books/{book_id}/planner:
+    get:
+      tags: [预算、日历与报表]
+      operationId: listPlanner
+      summary: 读取生活规划与关联流水的当前净额
+      description: 情侣本 calendar 返回当月计划及日历设置，wishes 返回全部心愿。仅本人个人本可用 salary（当年已存月份及上月）和 cooling（全部待购项及所选月试算）。金额按分，日期按账本时区。响应禁止缓存。
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/PlannerBook'
+      - name: view
+        in: query
+        required: true
+        schema: { type: string, enum: [calendar, wishes, salary, cooling] }
+      - name: month
+        in: query
+        required: true
+        schema: { type: string, pattern: '^[1-9][0-9]{3}-(0[1-9]|1[0-2])$' }
+      responses:
+        '200':
+          description: 当前视图内的规划项；不包含对方的个人账本信息。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/PlannerItem' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/planner/{item_id}:
+    parameters:
+    - $ref: '#/components/parameters/PlannerBook'
+    - $ref: '#/components/parameters/PlannerKey'
+    - $ref: '#/components/parameters/Idempotency'
+    - $ref: '#/components/parameters/CSRF'
+    - $ref: '#/components/parameters/Revision'
+    put:
+      tags: [预算、日历与报表]
+      operationId: savePlannerItem
+      summary: 新建或完整替换一份规划
+      description: If-Match 首次用 "0"，更新传规划当前版本。只保存参数，不写正式流水，不改变实际余额、预算或待结算金额。
+      security: [{ WebSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlannerData' }
+      responses:
+        '200': { $ref: '#/components/responses/PlannerSaved' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+    delete:
+      tags: [预算、日历与报表]
+      operationId: deletePlannerItem
+      summary: 删除规划及其关联关系，保留正式流水
+      security: [{ WebSession: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/PlannerSaved' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/planner/{item_id}/like:
+    parameters:
+    - $ref: '#/components/parameters/PlannerBook'
+    - $ref: '#/components/parameters/PlannerKey'
+    - $ref: '#/components/parameters/Idempotency'
+    - $ref: '#/components/parameters/CSRF'
+    - $ref: '#/components/parameters/Revision'
+    put:
+      tags: [预算、日历与报表]
+      operationId: likePlannerWish
+      summary: 仅为本人设置或撤销未排期心愿的想去状态
+      description: 提议人默认想去，修改待排期心愿内容后仅保留编辑者的表态，两人均想去方可安排日期。
+      security: [{ WebSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [liked]
+              additionalProperties: false
+              properties:
+                liked: { type: boolean }
+      responses:
+        '200': { $ref: '#/components/responses/PlannerSaved' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
   /api/v1/books/{book_id}/budgets/{month}:
     get:
       tags:
@@ -8903,6 +9035,17 @@ components:
       scheme: bearer
       description: 仅限内网服务身份，绑定任务和受众。
   parameters:
+    PlannerBook:
+      name: book_id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[A-Za-z0-9_-]{1,96}$' }
+    PlannerKey:
+      name: item_id
+      in: path
+      required: true
+      description: calendar 是本账本的节日设置；date- 随机 ID 为计划或约会；salary-YYYY-MM 为月度试算；cool- 随机 ID 为待购项。
+      schema: { $ref: '#/components/schemas/PlannerID' }
     Idempotency:
       name: Idempotency-Key
       in: header
@@ -9809,6 +9952,9 @@ components:
     Account:
       type: object
       properties:
+        movement_minor:
+          type: integer
+          description: 全账本截至指定时刻的累计有效账户变动，单位为分。未指定时刻时统计全部有效变动。
         id:
           type: string
           minLength: 1
@@ -10178,9 +10324,138 @@ components:
       - amount_minor
       - use_reserved_minor
       description: 实际动用额不大于本笔分配额及本人已预留。
+    PlannerID:
+      type: string
+      pattern: '^(calendar|salary-[1-9][0-9]{3}-(0[1-9]|1[0-2])|(cool|date)-[a-zA-Z0-9_-]{8,64})$'
+    PlannerRef:
+      type: object
+      additionalProperties: false
+      required: [id, version]
+      description: 用户在站内确认记账时附加，在记账事务内校验账本、规划版本及状态。计划可关联多笔支出，试算和待购项各限一笔有效流水。
+      properties:
+        id: { $ref: '#/components/schemas/PlannerID' }
+        version: { type: integer, minimum: 1 }
+    PlannerItem:
+      type: object
+      required: [id, kind, version, author_id, likes, data, entries]
+      properties:
+        id: { $ref: '#/components/schemas/PlannerID' }
+        kind: { type: string, enum: [calendar, date, salary, cool] }
+        version: { type: integer, minimum: 1 }
+        author_id: { type: string }
+        likes: { type: array, items: { type: string }, uniqueItems: true, maxItems: 2 }
+        data: { $ref: '#/components/schemas/PlannerData' }
+        entries:
+          type: array
+          description: 关联原单的最新版本；已作废的不计，冲减可跨月。
+          items:
+            type: object
+            required: [id, occurred_at, amount_minor, net_minor]
+            properties:
+              id: { type: string }
+              occurred_at: { type: string, format: date-time }
+              amount_minor: { type: integer, minimum: 1 }
+              net_minor: { type: integer, description: 原单金额减有效退款及报销回款 }
+    PlannerData:
+      oneOf:
+      - $ref: '#/components/schemas/CalendarPreferences'
+      - $ref: '#/components/schemas/DatePlan'
+      - $ref: '#/components/schemas/SalarySheet'
+      - $ref: '#/components/schemas/CoolingItem'
+    CalendarPreferences:
+      type: object
+      additionalProperties: false
+      required: [hidden, anniversaries]
+      properties:
+        hidden:
+          type: array
+          maxItems: 64
+          items: { type: string, minLength: 1, maxLength: 24 }
+          description: 双方共同隐藏的节日名称列表。
+        anniversaries:
+          type: array
+          maxItems: 40
+          items:
+            type: object
+            additionalProperties: false
+            required: [title, day]
+            properties:
+              title: { type: string, minLength: 1, maxLength: 24 }
+              day: { type: string, format: date, description: 首次公历日期 }
+              lunar: { type: boolean, description: 每年按农历过，支持 1901 至 2100 年 }
+    DatePlan:
+      type: object
+      additionalProperties: false
+      required: [title]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 48 }
+        day:
+          description: 计划日；只有尚未排期的心愿允许为空。
+          oneOf:
+          - { type: string, format: date }
+          - { const: '' }
+        budget_minor: { $ref: '#/components/schemas/PlannerAmount' }
+        place: { type: string, maxLength: 80 }
+        note: { type: string, maxLength: 300 }
+        wish: { type: boolean }
+        done: { type: boolean, description: 仅当天及以前可完成 }
+        memory: { type: string, maxLength: 500 }
+    CoolingItem:
+      type: object
+      additionalProperties: false
+      required: [title, amount_minor, category, until]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 48 }
+        amount_minor: { type: integer, minimum: 1, maximum: 999999999999 }
+        category: { type: string, minLength: 1, maxLength: 24 }
+        until: { type: string, format: date, description: 最早可确认购买的日期 }
+        reason: { type: string, maxLength: 300 }
+        dismissed: { type: boolean }
+    PlannerAmount: { type: integer, minimum: 0, maximum: 999999999999, description: 人民币分 }
+    SalarySheet:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      description: 工资模式可叠加多种收入，须填写上下班与出勤。生活费模式只填 allowance_minor 和预计生活支出 living_minor。应发须为正，扣款不得超过应发。未勾选项目不传。
+      properties:
+        mode: { type: string, enum: [salary, allowance] }
+        allowance_minor: { $ref: '#/components/schemas/PlannerAmount' }
+        base_minor: { $ref: '#/components/schemas/PlannerAmount' }
+        commission:
+          type: object
+          additionalProperties: false
+          required: [amount_minor]
+          properties:
+            amount_minor:
+              $ref: '#/components/schemas/PlannerAmount'
+              description: 指定 rate_bps 时为业绩额，否则为固定提成金额。
+            rate_bps: { type: integer, minimum: 0, maximum: 10000, description: 万分比 }
+        attendance_minor: { $ref: '#/components/schemas/PlannerAmount' }
+        hourly_minor: { $ref: '#/components/schemas/PlannerAmount' }
+        pieces:
+          type: array
+          maxItems: 12
+          items:
+            type: object
+            additionalProperties: false
+            required: [count, unit_minor]
+            properties:
+              count: { type: integer, minimum: 1, maximum: 10000000 }
+              unit_minor: { type: integer, minimum: 1, maximum: 999999999999 }
+        insurance_minor: { $ref: '#/components/schemas/PlannerAmount', description: 五险个人月缴合计 }
+        fund_minor: { $ref: '#/components/schemas/PlannerAmount', description: 个人公积金月缴；到手扣一次，双边受限储蓄计两份 }
+        tax_minor: { $ref: '#/components/schemas/PlannerAmount' }
+        living_minor: { $ref: '#/components/schemas/PlannerAmount' }
+        start: { type: string, description: 工资模式为 HH:mm，生活费模式留空 }
+        end: { type: string, description: 工资模式为 HH:mm，早于上班表示次日下班 }
+        break_minutes: { type: integer, minimum: 0, maximum: 1439 }
+        work_days: { type: integer, minimum: 0, maximum: 31 }
+        hours_100: { type: integer, minimum: 0, maximum: 74400, description: 百分之一小时，0 为按排班推算 }
     Spend:
       type: object
       properties:
+        planner:
+          $ref: '#/components/schemas/PlannerRef'
         kind:
           type: string
           enum:
@@ -10276,6 +10551,8 @@ components:
     Earn:
       type: object
       properties:
+        planner:
+          $ref: '#/components/schemas/PlannerRef'
         kind:
           type: string
           enum:
@@ -10343,8 +10620,7 @@ components:
       - amount_minor
       - currency
       - occurred_at
-      - account_id
-      description: 指定普通账户和一种分类。
+      description: 指定一种收入分类。个人本必须指定收款账户；共同收入不传私人账户，不计入分摊或结算。薪资试算仅允许在个人本确认到账。
       oneOf:
       - required:
         - category_id
@@ -10738,6 +11014,12 @@ components:
     Entry:
       type: object
       properties:
+        disputed:
+          type: boolean
+        claim_remaining_minor:
+          type: integer
+          minimum: 0
+          description: 计入跨月退款及报销回款后的剩余可报销金额，单位为分。
         id:
           type: string
           minLength: 1
@@ -10771,6 +11053,8 @@ components:
           - mcp
           - schedule
           - system
+          - web
+          - worker
         data:
           $ref: '#/components/schemas/EntryData'
         refundable_minor:
@@ -10862,16 +11146,30 @@ components:
       description: 无后续页时省略 next_cursor。
     ReviseEntryInput:
       type: object
+      description: 沿用原流水类型和已有规划关联。共同支出改变金额时须传完整的两行分摊；只改用途时可沿用原分摊。
       properties:
-        data:
-          $ref: '#/components/schemas/EntryData'
+        amount_minor: { type: integer, minimum: 1 }
+        currency: { type: string, enum: [CNY] }
+        occurred_at: { type: string, format: date-time }
+        category_id: { type: string }
+        new_category: { $ref: '#/components/schemas/NewCategory' }
+        account_id: { type: string }
+        merchant: { type: string }
+        note: { type: string }
+        tags: { type: array, items: { type: string } }
+        splits:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items: { $ref: '#/components/schemas/Split' }
         reason:
           type: string
           minLength: 1
           maxLength: 2000
       additionalProperties: false
       required:
-      - data
+      - amount_minor
+      - occurred_at
       - reason
     VoidEntryInput:
       type: object
@@ -12556,6 +12854,12 @@ components:
     Balances:
       type: object
       properties:
+        net_expense_minor:
+          type: integer
+          description: 共同账本累计净支出，单位为分。
+        has_dispute:
+          type: boolean
+          description: 任一月份存在未作废的争议流水。
         positions:
           type: array
           items:
@@ -14828,6 +15132,16 @@ components:
       required:
       - field
   responses:
+    PlannerSaved:
+      description: 规划 ID 与单独的规划版本号；删除后版本为 0。
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id, version]
+            properties:
+              id: { $ref: '#/components/schemas/PlannerID' }
+              version: { type: integer, minimum: 0 }
     E400:
       description: MALFORMED，格式或必需请求头错误
       content:

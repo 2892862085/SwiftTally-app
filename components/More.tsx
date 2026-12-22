@@ -1,4 +1,5 @@
 import { SettingsPanels } from './SettingsPanels'
+import { PlanShortcuts } from './Home'
 import { useEffect, useState } from 'react'
 import { ArrowRight, CaretRight, Heart } from '@phosphor-icons/react'
 import { active, cents, dayLabel, raw, together, type Item } from '@/lib/ledger'
@@ -6,8 +7,22 @@ import { useApp } from './context'
 import { Empty, EntryRow, Field, Form, Info, Modal, More, Mark } from './UI'
 import { download, exportCsv } from './Csv'
 import * as api from '@/lib/api'
+import { readHistory } from '@/lib/remote'
 export function Settings() {
-  const { space, book, open, go, hidden, toggle, user, logout, setPreference } = useApp()
+  const { space, book, open, go, hidden, toggle, user, logout, setPreference, index, notify } = useApp()
+  const [exporting, setExporting] = useState(false)
+  async function exportBook(format: 'csv' | 'json') {
+    setExporting(true)
+    try {
+      const full = { ...book, entries: await readHistory(index) }
+      if (format === 'csv') exportCsv(active(full), book.shared)
+      else download('个人账本.json', JSON.stringify({ format: 1, book: full }, null, 2), 'application/json')
+    } catch {
+      notify('导出失败，请重试')
+    } finally {
+      setExporting(false)
+    }
+  }
   return (
     <div className="stack">
       <section className="card stack">
@@ -20,6 +35,7 @@ export function Settings() {
           <small className="block">当前账号 · {user.email}</small>
         </div>
         <SettingsPanels />
+        <PlanShortcuts />
         <div className="grid grid-cols-2 gap-2">
           {!book.shared && (
             <button className="soft" onClick={() => go('accounts')}>
@@ -63,17 +79,11 @@ export function Settings() {
             导入 CSV
           </button>
         )}
-        <button className="soft" disabled={hidden} onClick={() => exportCsv(active(book), book.shared)}>
-          导出当前账本 CSV
+        <button className="soft" disabled={hidden || exporting} onClick={() => exportBook('csv')}>
+          {exporting ? '正在导出…' : '导出当前账本 CSV'}
         </button>
         {!book.shared && (
-          <button
-            className="soft"
-            disabled={hidden}
-            onClick={() =>
-              download('个人账本.json', JSON.stringify({ format: 1, book }, null, 2), 'application/json')
-            }
-          >
+          <button className="soft" disabled={hidden || exporting} onClick={() => exportBook('json')}>
             导出个人账本 JSON
           </button>
         )}
@@ -284,7 +294,9 @@ export function PairEditor() {
           <Field title="账本名称">
             <input name="name" required defaultValue="两只猫" maxLength={20} />
           </Field>
-          <p className="notice">仅共享正式流水、分摊和共同目标，不共享个人账户和备注。</p>
+          <p className="notice">
+            双方共享情侣本的收支、分摊、目标、日历与约会心愿。个人账户、薪资试算和想买清单不共享。
+          </p>
         </Form>
       )}
     </Modal>
@@ -324,7 +336,7 @@ export function JoinPair() {
           <>
             <Info label="账本">{preview.book_name}</Info>
             <Info label="邀请人">{preview.inviter_name}</Info>
-            <small>接受后对方确认配对，才会共享正式流水、分摊与共同目标。</small>
+            <small>对方确认配对后，双方可查看情侣本的收支、分摊、目标、日历与约会心愿。</small>
           </>
         ) : (
           <Field title="邀请码">
@@ -342,7 +354,7 @@ export function Together() {
     return (
       <section className="card stack">
         <Empty
-          title="两个人的花费，分开记实付与应担"
+          title="一起记收支、安排纪念日，也能分别记实付与应担"
           action="新建情侣本"
           onClick={() => open({ kind: 'createPair' })}
         />
@@ -356,7 +368,8 @@ export function Together() {
       <section className="card stack">
         <Heart className="text-green" size={36} weight="duotone" />
         <h2>{space.pair.name}</h2>
-        <p>共同流水、分摊明细与共同目标双方可见。个人账户和私人备注留在个人本。</p>
+        <p>双方共享收支、分摊、目标、日历与约会心愿。个人账户、薪资试算和想买清单留在个人本。</p>
+        <PlanShortcuts pair />
         <button className="primary" onClick={() => go('together', { scope: 'pair' })}>
           进入情侣账本 <ArrowRight />
         </button>
@@ -364,69 +377,82 @@ export function Together() {
     )
   const s = together(book),
     pending = book.settlements.find((x) => x.state === '提议' || x.state === '已转')
-  const disputed = active(book).some((e) => e.disputed)
+  const disputed = book.sharedTotals?.disputed ?? active(book).some((e) => e.disputed)
   return (
-    <section className="card stack">
-      <h2>共同收支与结算</h2>
-      <div className="notice">
-        <small>整本净额 · {s.net === 0 ? '已结清' : s.net > 0 ? '我应收' : '我应付'}</small>
-        <h2 className="mt-1">{money(Math.abs(s.net))}</h2>
-      </div>
-      <div>
-        <Info label="累计共同支出">{money(s.total)}</Info>
-        <Info label="我垫付 / 应担">
-          {money(s.paid)} / {money(s.share)}
-        </Info>
-        <Info label="对方垫付 / 应担">
-          {money(s.total - s.paid)} / {money(s.total - s.share)}
-        </Info>
-        <Info label="已收结算净额">{money(s.settled)}</Info>
-      </div>
-      {disputed && <p className="error">有争议项，处理后再结算。</p>}
-      {!book.archived && (
-        <>
-          <button className="primary" onClick={() => open({ kind: 'new' })}>
-            记一笔共同支出
-          </button>
-          <button className="soft" disabled={!s.net || disputed} onClick={() => open({ kind: 'settle' })}>
-            {pending ? '核对结算' : '发起结算'}
-          </button>
-        </>
-      )}
-      <More onClick={() => go('entries')}>全部共同流水</More>
-      {report.rows.map((e) => (
-        <EntryRow key={e.id} e={e} />
-      ))}
-      {book.settlements.map((r, i) => (
-        <Info key={i} label={r.date + ' · ' + r.state}>
-          {money(Math.abs(r.amount))}
-        </Info>
-      ))}
-      {!book.archived &&
-        (leaving ? (
-          <div className="notice">
-            退出将冻结共同流水、目标和待结款，未结净额 {money(s.net)} 不会清零。
-            <div className="between">
-              <button className="link" onClick={() => setLeaving(false)}>
-                取消
-              </button>
-              <button
-                className="danger"
-                onClick={async () => {
-                  const ok = await act(() => api.books.leave(index.bookId, index.bookVersion), '已退出并归档')
-                  if (ok) await refreshBooks()
-                }}
-              >
-                确认退出
-              </button>
-            </div>
-          </div>
-        ) : (
-          <button className="danger" onClick={() => setLeaving(true)}>
-            退出并归档
-          </button>
+    <div className="stack">
+      <PlanShortcuts pair />
+      <section className="card stack">
+        <h2>共同收支与结算</h2>
+        <div className="notice">
+          <small>整本净额 · {s.net === 0 ? '已结清' : s.net > 0 ? '我应收' : '我应付'}</small>
+          <h2 className="mt-1">{money(Math.abs(s.net))}</h2>
+        </div>
+        <div>
+          <Info label="本月共同收入">{money(report.earned)}</Info>
+          <Info label="累计共同支出">{money(s.total)}</Info>
+          <Info label="我垫付 / 应担">
+            {money(s.paid)} / {money(s.share)}
+          </Info>
+          <Info label="对方垫付 / 应担">
+            {money(s.total - s.paid)} / {money(s.total - s.share)}
+          </Info>
+          <Info label="已收结算净额">{money(s.settled)}</Info>
+        </div>
+        {disputed && <p className="error">有争议项，处理后再结算。</p>}
+        {!book.archived && (
+          <>
+            <button className="primary" onClick={() => open({ kind: 'new' })}>
+              记一笔共同支出
+            </button>
+            <button
+              className="soft"
+              onClick={() => open({ kind: 'new', draft: { kind: '收入', category: '其他收入' } })}
+            >
+              记一笔共同收入
+            </button>
+            <button className="soft" disabled={!s.net || disputed} onClick={() => open({ kind: 'settle' })}>
+              {pending ? '核对结算' : '发起结算'}
+            </button>
+          </>
+        )}
+        <More onClick={() => go('entries')}>全部共同流水</More>
+        {report.rows.slice(0, 20).map((e) => (
+          <EntryRow key={e.id} e={e} />
         ))}
-    </section>
+        {book.settlements.map((r, i) => (
+          <Info key={i} label={r.date + ' · ' + r.state}>
+            {money(Math.abs(r.amount))}
+          </Info>
+        ))}
+        {!book.archived &&
+          (leaving ? (
+            <div className="notice">
+              退出将冻结共同流水、目标、日历、心愿和待结款，未结净额 {money(s.net)} 不会清零。
+              <div className="between">
+                <button className="link" onClick={() => setLeaving(false)}>
+                  取消
+                </button>
+                <button
+                  className="danger"
+                  onClick={async () => {
+                    const ok = await act(
+                      () => api.books.leave(index.bookId, index.bookVersion),
+                      '已退出并归档',
+                    )
+                    if (ok) await refreshBooks()
+                  }}
+                >
+                  确认退出
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button className="danger" onClick={() => setLeaving(true)}>
+              退出并归档
+            </button>
+          ))}
+      </section>
+    </div>
   )
 }
 export function Settle() {

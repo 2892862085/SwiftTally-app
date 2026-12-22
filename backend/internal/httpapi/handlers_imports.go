@@ -150,7 +150,7 @@ func (s *Server) previewImport(w http.ResponseWriter, r *http.Request) {
 				state, message = "invalid", "发生时间格式错误"
 			}
 		}
-		// 来源事件号去重：已入账的同来源同号视为重复
+		// 同来源事件号或本账本导出的流水 ID 均可跨月去重。
 		dupID := ""
 		if state == "ready" && row.ExternalID != "" {
 			var existing string
@@ -158,8 +158,10 @@ func (s *Server) previewImport(w http.ResponseWriter, r *http.Request) {
 				`SELECT entry_id FROM import_rows
 				  WHERE book_id = ? AND origin = ? AND source_account = ?
 				    AND external_event_id = ? AND state = 'posted'
+				  UNION ALL
+				 SELECT id FROM entries WHERE book_id = ? AND id = ? AND status IN ('posted','disputed')
 				  LIMIT 1`,
-				c.BookID, in.Source, in.SourceAccountID, row.ExternalID).Scan(&existing)
+				c.BookID, in.Source, in.SourceAccountID, row.ExternalID, c.BookID, row.ExternalID).Scan(&existing)
 			if err == nil && existing != "" {
 				state, message, dupID = "duplicate", "来源事件号已导入", existing
 			}
@@ -683,8 +685,8 @@ func (s *Server) rollbackImport(w http.ResponseWriter, r *http.Request) {
 			blocked++
 			continue
 		}
-		// 冲回：置为 voided，由变动表反向冲回
-		tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
+		// 冲回：置为 voided，由触发器减去原变动和支出
+		tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
 		if txErr != nil {
 			blocked++
 			continue
@@ -698,6 +700,11 @@ func (s *Server) rollbackImport(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := tx.WriteAudit(r.Context(), "import.rollback", it.entryID, "ok",
 			map[string]any{"batch_id": batchID, "row_no": it.rowNo}); err != nil {
+			tx.Rollback()
+			blocked++
+			continue
+		}
+		if err := tx.RecordChange(r.Context(), "entry", it.entryID, "voided"); err != nil {
 			tx.Rollback()
 			blocked++
 			continue

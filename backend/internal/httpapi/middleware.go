@@ -206,6 +206,10 @@ const (
 
 // parseLimit 解析 limit 查询参数：默认 30，最大 100。
 func parseLimit(r *http.Request) (int, *domain.AppError) {
+	return parsePageLimit(r, maxLimit)
+}
+
+func parsePageLimit(r *http.Request, maximum int) (int, *domain.AppError) {
 	raw := r.URL.Query().Get("limit")
 	if raw == "" {
 		return defaultLimit, nil
@@ -213,7 +217,7 @@ func parseLimit(r *http.Request) (int, *domain.AppError) {
 	v := 0
 	if len(raw) > 4 {
 		return 0, domain.NewError(domain.CodeValidationFailed, "limit 超出范围").
-			WithField("limit", "RANGE", "limit 须在 1–100 之间")
+			WithField("limit", "RANGE", "limit 须在 1–"+itoa64(int64(maximum))+" 之间")
 	}
 	for _, c := range raw {
 		if c < '0' || c > '9' {
@@ -222,9 +226,9 @@ func parseLimit(r *http.Request) (int, *domain.AppError) {
 		}
 		v = v*10 + int(c-'0')
 	}
-	if v < 1 || v > maxLimit {
+	if v < 1 || v > maximum {
 		return 0, domain.NewError(domain.CodeValidationFailed, "limit 超出范围").
-			WithField("limit", "RANGE", "limit 须在 1–100 之间")
+			WithField("limit", "RANGE", "limit 须在 1–"+itoa64(int64(maximum))+" 之间")
 	}
 	return v, nil
 }

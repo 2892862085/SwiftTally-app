@@ -9,7 +9,7 @@
 import * as api from './api'
 import type { Account as LocalAccount, Book, Entry, Goal, Item, Kind, Rule, Settlement } from './ledger'
 import { emptyBook, type Scope, type Space } from './data'
-import { pad } from './ledger'
+import { monthShift, pad } from './ledger'
 
 // ---- 时间 ----
 
@@ -127,6 +127,7 @@ export type RemoteIndex = {
   bookId: string
   bookVersion: number
   bookSeq: number
+  names: NameIndex
   accountId: Record<string, string>
   accountVersion: Record<string, number>
   categoryId: Record<string, string>
@@ -158,6 +159,7 @@ const emptyIndex = (bookId: string): RemoteIndex => ({
   bookId,
   bookVersion: 1,
   bookSeq: 0,
+  names: { account: {}, category: {} },
   accountId: {},
   accountVersion: {},
   categoryId: {},
@@ -207,7 +209,9 @@ function mapEntry(e: api.Entry, idx: RemoteIndex, names: NameIndex): Entry {
     claim: d.claim_minor ? Number(d.claim_minor) : undefined,
     source: sourceLabel(e.source),
     status: e.status === 'voided' ? '已作废' : e.status === 'disputed' ? undefined : undefined,
-    disputed: e.status === 'disputed' || undefined,
+    disputed: e.disputed || e.status === 'disputed' || undefined,
+    refundable: e.refundable_minor,
+    claimRemaining: e.claim_remaining_minor,
   }
   if (split) {
     item.paid = split.paid_minor
@@ -227,6 +231,7 @@ function sourceLabel(s: api.Entry['source']) {
       return 'Agent'
     case 'schedule':
       return '周期'
+    case 'worker':
     case 'system':
       return '系统'
     default:
@@ -236,30 +241,93 @@ function sourceLabel(s: api.Entry['source']) {
 
 type NameIndex = { account: Record<string, string>; category: Record<string, string> }
 
-/** 拉取一个账本的全部可见数据并组装成本地 Book。 */
+export type LoadedBook = { book: Book; month: string; index: RemoteIndex; budget?: api.Budget }
+
+type EntryQuery = NonNullable<Parameters<typeof api.entries.list>[1]>
+
+async function readEntries(index: RemoteIndex, query: EntryQuery, signal?: AbortSignal) {
+  const rows = await fetchAll((cursor) =>
+    api.entries.list(index.bookId, { status: 'all', ...query, limit: 500, cursor }, signal),
+  )
+  return rows.map((row) => mapEntry(row, index, index.names))
+}
+
+// 导出和关联详情独立翻页，不把历史流水塞回当前月份或覆盖编辑版本。
+export function readHistory(index: RemoteIndex, relatedTo?: string, signal?: AbortSignal) {
+  return readEntries({ ...index, entryVersion: {} }, { related_to: relatedTo }, signal)
+}
+
+function namesChanged(before: NameIndex, after: NameIndex) {
+  return (['account', 'category'] as const).some((key) =>
+    Object.entries(before[key]).some(([id, name]) => after[key][id] !== name),
+  )
+}
+
+async function loadMonth(index: RemoteIndex, month: string, previous?: LoadedBook, signal?: AbortSignal) {
+  // 在读取流水之前取 book_seq。并发提交的记录最多在下一轮重复合并，不能跳过。
+  if (
+    previous &&
+    previous.month === month &&
+    previous.index.selfId === index.selfId &&
+    previous.index.bookId === index.bookId &&
+    !namesChanged(previous.index.names, index.names)
+  ) {
+    const after = previous.index.bookSeq
+    if (after === index.bookSeq) {
+      index.entryVersion = previous.index.entryVersion
+      return previous.book.entries
+    }
+    if (after < index.bookSeq && index.bookSeq - after <= 500) {
+      try {
+        // 更正可把流水移出当月，增量不能只查当月日期。
+        const changed = await readEntries(index, { changed_after: after }, signal)
+        index.entryVersion = { ...previous.index.entryVersion, ...index.entryVersion }
+        const entries = new Map(previous.book.entries.map((e) => [e.id, e]))
+        for (const e of changed) {
+          if (e.time.startsWith(month)) entries.set(e.id, e)
+          else {
+            entries.delete(e.id)
+            delete index.entryVersion[e.id]
+          }
+        }
+        return Array.from(entries.values())
+      } catch (err) {
+        if (!api.isApiError(err) || err.code !== 'CURSOR_EXPIRED') throw err
+      }
+    }
+  }
+  index.entryVersion = {}
+  return readEntries(index, { from: month + '-01', to: monthShift(month, 1) + '-01' }, signal)
+}
+
+/** 当前月份按变更序号刷新，历史月份在切换时按日期索引读取。 */
 export async function loadBook(
   bookId: string,
   month: string,
   selfId: string,
-): Promise<{ book: Book; index: RemoteIndex; budget?: api.Budget }> {
+  previous?: LoadedBook,
+  signal?: AbortSignal,
+  metadata?: api.Book,
+): Promise<LoadedBook> {
   const idx = emptyIndex(bookId)
   idx.selfId = selfId
-
-  const meta = await api.books.get(bookId)
+  const meta = metadata ?? (await api.books.get(bookId))
+  signal?.throwIfAborted()
   idx.bookVersion = meta.version
   idx.bookSeq = meta.book_seq
   const partner = meta.members.find((m) => m.id !== selfId)
   if (partner) idx.partnerId = partner.id
 
   const shared = meta.kind === 'pair'
-  const names: NameIndex = { account: {}, category: {} }
+  const names = idx.names
   const book = emptyBook(meta.name, shared)
   book.archived = meta.state === 'frozen'
 
   // 分类（个人与共同本都有）
-  const cats = await fetchAll((cursor) =>
-    api.categories.list(bookId, { limit: 100, cursor, include_archived: true }),
-  )
+  const [cats, accs] = await Promise.all([
+    fetchAll((cursor) => api.categories.list(bookId, { limit: 100, cursor, include_archived: true })),
+    shared ? [] : fetchAll((cursor) => api.accounts.list(bookId, { limit: 100, cursor })),
+  ])
   idx.categories = cats
   for (const c of cats) {
     if (!c.archived && (c.kind === 'expense' || !idx.categoryId[c.name])) idx.categoryId[c.name] = c.id
@@ -269,7 +337,6 @@ export async function loadBook(
 
   // 账户只在个人本
   if (!shared) {
-    const accs = await fetchAll((cursor) => api.accounts.list(bookId, { limit: 100, cursor }))
     book.accounts = accs.map((a): LocalAccount => {
       idx.accountId[a.name] = a.id
       idx.accountVersion[a.name] = a.version
@@ -277,34 +344,26 @@ export async function loadBook(
       return {
         name: a.name,
         kind: subtypeName(a.subtype),
+        movementTotal: a.movement_minor,
         opening: a.baseline_minor === undefined || a.baseline_minor === null ? null : a.baseline_minor,
       }
     })
   }
 
-  // 流水。后端默认只返回 posted，作废与争议单要单独取，
-  // 否则详情页会找不到刚作废的流水（本地模型保留作废单并显示「已作废」）。
-  const statusLists = await Promise.all(
-    (['posted', 'voided', 'disputed'] as const).map((status) =>
-      fetchAll((cursor) => api.entries.list(bookId, { limit: 100, cursor, status })),
-    ),
-  )
-  const seen = new Set<string>()
-  const rows: api.Entry[] = []
-  for (const list of statusLists) {
-    for (const e of list) {
-      if (seen.has(e.id)) continue
-      seen.add(e.id)
-      rows.push(e)
-    }
-  }
-  book.entries = rows.map((e) => mapEntry(e, idx, names))
-
-  // 预算（按月）
-  let budget: api.Budget | undefined
-  try {
-    const b = await api.planning.getBudget(bookId, month)
-    budget = b
+  signal?.throwIfAborted()
+  const [entries, budget, schedules, goalRows, templates] = await Promise.all([
+    loadMonth(idx, month, previous, signal),
+    api.planning.getBudget(bookId, month).catch((e) => {
+      if (!api.isApiError(e) || e.status !== 404) throw e
+      return undefined
+    }),
+    fetchAll((cursor) => api.planning.listSchedules(bookId, { limit: 100, cursor })),
+    fetchAll((cursor) => api.goals.list(bookId, { limit: 100, cursor })),
+    fetchAll(() => api.entries.listTemplates(bookId)),
+  ])
+  book.entries = entries
+  if (budget) {
+    const b = budget
     idx.budgetVersion[month] = b.version
     const limit = api.minor(b.limit_minor)
     if (limit > 0 || b.lines?.length) {
@@ -315,12 +374,9 @@ export async function loadBook(
       }
       book.budgets[month] = { total: limit, limits }
     }
-  } catch (e) {
-    if (!api.isApiError(e) || e.status !== 404) throw e
   }
 
   // 周期账单
-  const schedules = await fetchAll((cursor) => api.planning.listSchedules(bookId, { limit: 100, cursor }))
   book.rules = schedules.map((s): Rule => {
     idx.scheduleId[s.id] = s.id
     idx.scheduleVersion[s.id] = s.version
@@ -369,7 +425,6 @@ export async function loadBook(
   }
 
   // 目标
-  const goalRows = await fetchAll((cursor) => api.goals.list(bookId, { limit: 100, cursor }))
   book.goals = await Promise.all(
     goalRows.map(async (g): Promise<Goal> => {
       idx.goalVersion[g.id] = g.version
@@ -397,7 +452,6 @@ export async function loadBook(
   )
 
   // 模板
-  const templates = await fetchAll(() => api.entries.listTemplates(bookId))
   book.templates = templates.map((t): Item => {
     idx.templateId[t.id] = t.id
     idx.templateVersion[t.id] = t.version
@@ -414,18 +468,26 @@ export async function loadBook(
 
   // 结算（仅共同本）
   if (shared) {
-    try {
-      // 先取往来，拿到「成员行 id ↔ 用户 id」的对应关系与 basis_seq
-      try {
-        const bal = await api.shared.balances(bookId)
-        idx.basisSeq = bal.basis_seq
-        for (const b of bal.balances || []) {
-          if (b.user_id === selfId || b.member_id === selfId) idx.selfMemberId = b.member_id
-          else idx.partnerMemberId = b.member_id
-        }
-      } catch {
-        // 往来尚不可见时，id 由结算记录反推
+    // 两人已加入时，必须取得整本往来，不能把当前月分摊误作全部未结款。
+    if (meta.members.length === 2) {
+      const bal = await api.shared.balances(bookId)
+      idx.basisSeq = bal.basis_seq
+      for (const b of bal.balances || []) {
+        if (b.user_id === selfId || b.member_id === selfId) {
+          idx.selfMemberId = b.member_id
+          book.sharedTotals = {
+            total: bal.net_expense_minor,
+            paid: b.paid_minor,
+            share: b.share_minor,
+            net: b.net_minor,
+            settled: (b.settled_in_minor ?? 0) - (b.settled_out_minor ?? 0),
+            disputed: bal.has_dispute,
+          }
+        } else idx.partnerMemberId = b.member_id
       }
+      if (!book.sharedTotals) throw Error('无法读取共同账本往来')
+    }
+    try {
       const settlements = await fetchAll(() => api.shared.listSettlements(bookId))
       book.settlements = settlements.map((s, i) => {
         idx.settlementId[i] = s.id
@@ -446,17 +508,20 @@ export async function loadBook(
     }
   }
 
-  return { book, index: idx, budget }
+  return { book, index: idx, budget, month }
 }
 
 /** 游标翻页取全量。 */
 async function fetchAll<T>(page: (cursor?: string) => Promise<api.Page<T>>): Promise<T[]> {
   const out: T[] = []
   let cursor: string | undefined
-  for (let i = 0; i < 50; i++) {
+  const seen = new Set<string>()
+  for (;;) {
     const res = await page(cursor)
     out.push(...(res.items || []))
     if (!res.next_cursor) break
+    if (seen.has(res.next_cursor)) throw Error('分页游标重复，请重试')
+    seen.add(res.next_cursor)
     cursor = res.next_cursor
   }
   return out
@@ -465,6 +530,15 @@ async function fetchAll<T>(page: (cursor?: string) => Promise<api.Page<T>>): Pro
 // ---- 写入：本地语义 → 契约请求 ----
 
 export type PostOutcome = { receipt?: api.Receipt; approval?: api.Approval }
+
+function itemSplits(idx: RemoteIndex, item: Item) {
+  if (item.kind !== '支出' || item.paid === undefined || item.share === undefined || !idx.partnerId)
+    return undefined
+  return [
+    { member_id: idx.selfId, paid_minor: item.paid, share_minor: item.share },
+    { member_id: idx.partnerId, paid_minor: item.amount - item.paid, share_minor: item.amount - item.share },
+  ]
+}
 
 /** 记一笔。退款与报销回款必须走原单专用命令。 */
 export async function postItem(
@@ -516,6 +590,7 @@ export async function postItem(
   const kind = toApiKind(item.kind)
   const body: api.EntryInput = {
     kind,
+    planner: item.planner,
     amount_minor: item.amount,
     currency: 'CNY',
     occurred_at: toApiTime(item.time),
@@ -553,16 +628,7 @@ export async function postItem(
   }
 
   // 共同本分摊
-  if (item.paid !== undefined && item.share !== undefined && idx.partnerId) {
-    body.splits = [
-      { member_id: idx.selfId, paid_minor: item.paid, share_minor: item.share },
-      {
-        member_id: idx.partnerId,
-        paid_minor: item.amount - item.paid,
-        share_minor: item.amount - item.share,
-      },
-    ]
-  }
+  body.splits = itemSplits(idx, item)
 
   const res = await api.entries.post(bookId, body, opts.key)
   return normalize(res)
@@ -585,6 +651,7 @@ export async function reviseItem(
       currency: 'CNY',
       occurred_at: toApiTime(item.time),
       reason: reason || '用户更正',
+      splits: itemSplits(idx, item),
       merchant: item.title || undefined,
       note: item.note,
       account_id: item.account ? idx.accountId[item.account] : undefined,

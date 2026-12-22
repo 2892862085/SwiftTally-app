@@ -252,17 +252,9 @@ func (s *Server) monthNetExpense(r *http.Request, c service.Context,
 
 	var net int64
 	err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT COALESCE(SUM(CASE
-		         WHEN e.kind = 'expense' THEN r.amount_minor
-		         WHEN e.kind IN ('refund', 'reimbursement') THEN -r.amount_minor
-		         ELSE 0 END), 0)
-		   FROM entry_revisions r
-		   JOIN entries e ON e.id = r.entry_id AND e.book_id = r.book_id
-		  WHERE r.book_id = ? AND e.status = 'posted'
-		    AND r.occurred_at >= ? AND r.occurred_at < ?
-		    AND r.revision = e.current_version
-		    AND e.kind IN ('expense', 'refund', 'reimbursement')`),
-		c.BookID, start.UTC(), end.UTC()).Scan(&net)
+		`SELECT COALESCE(SUM(net_minor), 0) FROM daily_expenses
+		 WHERE book_id = ? AND day >= ? AND day < ?`),
+		c.BookID, store.FormatDate(start), store.FormatDate(end)).Scan(&net)
 	if err != nil {
 		return 0, domain.NewError(domain.CodeTemporary, "计算净消费失败")
 	}
@@ -1019,23 +1011,28 @@ func (s *Server) monthlyAverage(w http.ResponseWriter, r *http.Request) {
 	included := 0
 	excluded := []map[string]any{}
 
-	for i := 1; i <= window; i++ {
-		mStart := currentMonthStart.AddDate(0, -i, 0)
-		mEnd := mStart.AddDate(0, 1, 0)
-		monthKey := mStart.Format("2006-01")
-
-		// 覆盖情况
-		var coverage string
-		err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT coverage FROM month_stats WHERE book_id = ? AND owner_scope = '' AND month = ?`),
-			c.BookID, monthKey).Scan(&coverage)
-		if err != nil {
-			coverage = "" // 未记录
-		}
-
-		net, appErr := s.monthNetExpense(r, c, mStart, mEnd)
-		if appErr != nil {
-			writeError(w, r, appErr)
+	// 一次读取窗口内的日汇总和覆盖状态，空月也须返回。
+	rows, err := s.DB.QueryContext(r.Context(), `WITH periods AS (
+	    SELECT to_char($2::date - n * interval '1 month', 'YYYY-MM') AS month
+	    FROM generate_series(1, $3::int) n
+	), totals AS (
+	    SELECT to_char(day,'YYYY-MM') AS month, sum(net_minor) AS net
+	    FROM daily_expenses WHERE book_id=$1 AND day >= $4 AND day < $2 GROUP BY 1
+	)
+	SELECT p.month, COALESCE(s.coverage,''), COALESCE(t.net,0)
+	FROM periods p LEFT JOIN totals t ON t.month=p.month
+	LEFT JOIN month_stats s ON s.month=p.month AND s.book_id=$1 AND s.owner_scope=''
+	ORDER BY p.month DESC`, c.BookID, store.FormatDate(currentMonthStart), window, store.FormatDate(currentMonthStart.AddDate(0, -window, 0)))
+	if err != nil {
+		writeError(w, r, unavailable())
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var monthKey, coverage string
+		var net int64
+		if err := rows.Scan(&monthKey, &coverage, &net); err != nil {
+			writeError(w, r, unavailable())
 			return
 		}
 
@@ -1066,6 +1063,10 @@ func (s *Server) monthlyAverage(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	if rows.Err() != nil {
+		writeError(w, r, unavailable())
+		return
+	}
 	out := map[string]any{
 		"window":         window,
 		"as_of":          store.FormatDate(asOf),

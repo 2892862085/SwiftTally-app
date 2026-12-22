@@ -117,6 +117,12 @@ func (s *Server) Register(rt *Router) {
 	rt.Handle("POST", "/api/v1/books/{book_id}/loans/{loan_id}/reschedule-preview", s.previewLoanChange)
 	rt.Handle("POST", "/api/v1/books/{book_id}/loans/{loan_id}/reschedule", s.changeLoan)
 
+	// ---- 生活规划：共同日历、约会心愿、个人薪资与消费冷静期 ----
+	rt.Handle("GET", "/api/v1/books/{book_id}/planner", s.listPlanner)
+	rt.Handle("PUT", "/api/v1/books/{book_id}/planner/{item_id}", s.changePlanner)
+	rt.Handle("DELETE", "/api/v1/books/{book_id}/planner/{item_id}", s.changePlanner)
+	rt.Handle("PUT", "/api/v1/books/{book_id}/planner/{item_id}/like", s.changePlanner)
+
 	// ---- 预算、日历与报表（12）----
 	rt.Handle("GET", "/api/v1/books/{book_id}/budgets/{month}", s.getBudget)
 	rt.Handle("PUT", "/api/v1/books/{book_id}/budgets/{month}", s.setBudget)
@@ -354,4 +360,41 @@ func idempotencyScope(sess *service.ActiveSession, bookID string, r *http.Reques
 		BookID:     bookID,
 		RequestKey: r.Header.Get("Idempotency-Key"),
 	}
+}
+
+// beginVersionedChange 供规划修改及关联退款共用。先校验幂等重放，再锁账本和具体对象，
+// 与正式入账保持相同锁序。返回 nil 表示已响应；否则调用方负责提交或回滚。
+func (s *Server) beginVersionedChange(w http.ResponseWriter, r *http.Request, sess *service.ActiveSession, c service.Context, raw []byte) (*store.Tx, store.IdempotencyScope) {
+	ctx := r.Context()
+	scope := idempotencyScope(sess, c.BookID, r)
+	tx, err := s.DB.BeginLedgerTx(ctx, c.BookID, sess.UserID)
+	if err != nil {
+		writeError(w, r, unavailable())
+		return nil, scope
+	}
+	hash := payloadDigest(r.Method, r.URL.Path, queryString(r)+"|"+r.Header.Get("If-Match"), raw)
+	replay, issue := tx.LockIdempotency(ctx, scope, r.Method, r.URL.Path, queryString(r), hash)
+	if issue != nil {
+		tx.Rollback()
+		writeError(w, r, issue)
+		return nil, scope
+	}
+	if replay != nil && replay.Status == "succeeded" {
+		tx.Rollback()
+		writeJSON(w, replay.StatusCode, json.RawMessage(replay.Response))
+		return nil, scope
+	}
+	var active bool
+	err = tx.QueryRow(ctx, `SELECT b.state IN ('active','inviting') AND m.state='active'
+        FROM books b JOIN members m ON b.id=m.book_id WHERE b.id=? AND m.id=? FOR UPDATE OF b`, c.BookID, c.MemberID).Scan(&active)
+	if err != nil || !active {
+		tx.Rollback()
+		if err != nil {
+			writeError(w, r, unavailable())
+		} else {
+			writeError(w, r, domain.ErrNotVisible("当前账本不可写"))
+		}
+		return nil, scope
+	}
+	return tx, scope
 }

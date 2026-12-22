@@ -51,7 +51,7 @@ export function EntryEditor({
   const [text, setText] = useState<string>(cached?.text ?? (entry.amount ? raw(entry.amount) : ''))
   const [continuous, setContinuous] = useState(false),
     [more, setMore] = useState(!!base?.note || !!base?.tags || !!base?.claim || !!base?.goal)
-  const [check, setCheck] = useState(book.shared && review)
+  const [check, setCheck] = useState(book.shared && entry.kind === '支出' && review)
   const [expanded, setExpanded] = useState(false),
     [error, setError] = useState(''),
     [saved, setSaved] = useState('')
@@ -70,6 +70,8 @@ export function EntryEditor({
   const kind = entry.kind,
     linked = !!entry.origin,
     moving = transfer(kind)
+  const ordinary = kind === '支出' || kind === '收入'
+  const splitCost = book.shared && kind === '支出'
   const categories = categoryNames(index.categories, kind === '收入')
   const [typing, setTyping] = useState(false)
   const categoryIcon = (name: string) =>
@@ -107,7 +109,7 @@ export function EntryEditor({
     issue = ''
   try {
     amount = calculate(text)
-    if (book.shared) {
+    if (splitCost) {
       paidMinor = payer === '我' ? amount : payer === '对方' ? 0 : cents(paid, true)
       if (paidMinor > amount) throw Error('实付超过总额')
       if (style === '平摊') myShare = split(amount, 1, 2, paidMinor > 0)
@@ -130,7 +132,7 @@ export function EntryEditor({
     } else setText((t) => (t + v).slice(0, 42))
     input.current?.focus({ preventScroll: true })
   }
-  const pending = book.shared && (payer !== '我' || style !== '平摊' || !!edit)
+  const intent = useRef<{ data: string; key: string } | null>(null)
   async function save() {
     if (lock.current) return
     setError('')
@@ -142,7 +144,17 @@ export function EntryEditor({
       setError(issue || '请输入金额')
       return
     }
-    if (book.shared && !check) {
+    if ((book.shared || entry.planner) && entry.time > now) {
+      setError(
+        book.shared ? '请在实际收付后记账，未来的约会可以先加入日历计划' : '请在实际到账或付款后再记账',
+      )
+      return
+    }
+    if (splitCost && !index.partnerId) {
+      setError('请先完成情侣配对，再记录需要分摊的支出')
+      return
+    }
+    if (splitCost && !check) {
       setCheck(true)
       return
     }
@@ -153,16 +165,11 @@ export function EntryEditor({
         title: entry.title.trim() || entry.category || kind,
         claim: kind === '支出' && claim ? cents(claim) : undefined,
         use: goal && use ? (isBack(entry) ? -1 : 1) * cents(use) : undefined,
-        status: entry.time > now ? '待发生' : pending ? '待确认' : undefined,
+        status: entry.time > now ? '待发生' : undefined,
       }
-      if (book.shared) {
+      if (splitCost) {
         row.paid = paidMinor
         row.share = myShare
-        if (edit) {
-          row.id = id()
-          row.source = '更正 ' + edit.id
-          delete (row as Entry).history
-        }
       }
       const message = row.status
         ? row.status === '待发生'
@@ -172,16 +179,19 @@ export function EntryEditor({
           ? '已保存更正'
           : row.title + ' ' + money(amount, true) + ' 已记入' + book.name
       lock.current = true
+      const data = JSON.stringify(row)
+      if (intent.current?.data !== data) intent.current = { data, key: api.newIdempotencyKey() }
+      const requestKey = intent.current.key
 
       // 远端：财务计算与入账都在 Go 账务服务完成
       const ok = await act(async () => {
         if (edit) {
-          const out = await reviseItem(index, edit.id, row, '用户更正')
+          const out = await reviseItem(index, edit.id, row, '用户更正', requestKey)
           return out.approval ? '已提交，等待对方确认' : '已保存更正'
         }
         const out = await postItem(index, row, {
           // 同一次保存意图重试时复用同一幂等键，避免重复扣款
-          key: api.newIdempotencyKey(),
+          key: requestKey,
           goalAmount: row.use ? Math.abs(row.use) : undefined,
         })
         if (out.approval) return '已提交，等待对方确认'
@@ -209,8 +219,9 @@ export function EntryEditor({
         return
       }
       if (!edit && !draft) sessionStorage.removeItem(cacheKey)
-      if (!row.status) setMonth(monthOf(row.time))
+      if (!row.status && !row.planner) setMonth(monthOf(row.time))
       if (continuous && !book.shared && !linked && !edit) {
+        intent.current = null
         setEntry({
           kind,
           id: id(),
@@ -350,18 +361,17 @@ export function EntryEditor({
           </details>
           {err}
           <button className="primary" disabled={!!issue} onClick={save}>
-            {pending ? '请对方确认' : '确认记入情侣本'}
+            {edit ? '确认更正共同支出' : '确认记入情侣本'}
           </button>
         </div>
       </Modal>
     )
-  const ordinary = kind === '支出' || kind === '收入'
   return (
     <Modal
       title={edit ? '更正流水' : book.name}
       onClose={leave}
       action={
-        !edit && !linked && !book.shared ? (
+        !edit && !linked && !book.shared && !entry.planner ? (
           <button
             className={'link ' + (!continuous ? 'text-muted' : '')}
             onClick={() => setContinuous(!continuous)}
@@ -375,7 +385,9 @@ export function EntryEditor({
     >
       <div className="editor stack">
         {cached && !saved && <small>已恢复「{book.name}」未完成的草稿</small>}
-        {!linked && !entry.bill && !book.shared && !edit ? (
+        {!linked && !entry.bill && !entry.planner && !edit && book.shared ? (
+          <Segment values={['支出', '收入']} current={kind} choose={(v) => changeKind(v as Kind)} />
+        ) : !linked && !entry.bill && !entry.planner && !book.shared && !edit ? (
           <>
             <Segment
               values={['支出', '收入', '转账', '还款']}
@@ -401,6 +413,8 @@ export function EntryEditor({
             <small>{book.shared ? '共同可见' : '仅自己可见'}</small>
           </div>
         )}
+        {book.shared && kind === '收入' && <small>共同收入双方可见，不计入垫付、分摊或个人账户。</small>}
+        {entry.planner && <small>确认后将关联这笔真实流水，请核对金额与收付时间。</small>}
         <label className="amountInput">
           <span>金额</span>
           <b>¥</b>
@@ -489,6 +503,7 @@ export function EntryEditor({
             label="发生时间"
             compact
             withTime
+            max={book.shared || entry.planner ? now : undefined}
             value={entry.time}
             onChange={(time) => set({ time })}
           />
@@ -512,10 +527,12 @@ export function EntryEditor({
             value={entry.title}
             onChange={(e) => set({ title: e.target.value })}
           />
-          <button aria-expanded={more} onClick={() => setMore(!more)} className="link shrink-0">
-            {more ? '收起' : book.shared ? '关联目标' : '更多信息'}
-            <CaretDown />
-          </button>
+          {(!book.shared || splitCost) && (
+            <button aria-expanded={more} onClick={() => setMore(!more)} className="link shrink-0">
+              {more ? '收起' : book.shared ? '关联目标' : '更多信息'}
+              <CaretDown />
+            </button>
+          )}
         </div>
         {more && (
           <>
@@ -594,7 +611,15 @@ export function EntryEditor({
         {saved && <p className="notice">{saved}</p>}
         {err}
         <button className="primary save" onClick={save}>
-          {book.shared ? '核对共同支出' : entry.time > now ? '加入待办' : edit ? '保存更正' : '保存' + kind}{' '}
+          {splitCost
+            ? '核对共同支出'
+            : entry.time > now
+              ? '加入待办'
+              : edit
+                ? '保存更正'
+                : book.shared
+                  ? '保存共同收入'
+                  : '保存' + kind}{' '}
           {amount > 0 && money(amount)}
         </button>
       </div>

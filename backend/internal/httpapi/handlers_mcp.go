@@ -616,14 +616,12 @@ func (s *Server) toolSpendingSummary(r *http.Request, conn *mcpConnection,
 	}
 	var sum, included int64
 	err = s.DB.QueryRowContext(r.Context(), `WITH totals AS (
- SELECT to_char(rv.occurred_at AT TIME ZONE $2,'YYYY-MM') AS m,
- SUM(CASE WHEN e.kind='expense' THEN rv.amount_minor ELSE -rv.amount_minor END) AS net
- FROM entries e JOIN entry_revisions rv ON rv.entry_id=e.id AND rv.book_id=e.book_id AND rv.revision=e.current_version
- WHERE e.book_id=$1 AND e.status='posted' AND e.kind IN ('expense','refund','reimbursement') AND rv.occurred_at<$3 GROUP BY 1
+ SELECT to_char(day,'YYYY-MM') AS m, SUM(net_minor) AS net
+ FROM daily_expenses WHERE book_id=$1 AND day<$2 GROUP BY 1
  ), coverage AS (SELECT month AS m,coverage FROM month_stats WHERE book_id=$1 AND owner_scope='')
  SELECT COALESCE(sum(net),0),count(*) FROM totals FULL JOIN coverage USING(m)
- WHERE m>=$4 AND m<$5 AND coverage.coverage IS DISTINCT FROM 'missing'
- AND (net<>0 OR coverage.coverage IN ('confirmed_zero','complete'))`, c.BookID, c.Timezone, monthEnd.UTC(), floor, monthEnd.Format("2006-01")).Scan(&sum, &included)
+ WHERE m>=$3 AND m<$4 AND coverage.coverage IS DISTINCT FROM 'missing'
+ AND (net<>0 OR coverage.coverage IN ('confirmed_zero','complete'))`, c.BookID, store.FormatDate(monthEnd), floor, monthEnd.Format("2006-01")).Scan(&sum, &included)
 	if err != nil {
 		return nil, unavailable()
 	}

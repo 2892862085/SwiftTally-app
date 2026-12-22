@@ -83,7 +83,11 @@ func main() {
 		}
 		pending++
 		start := time.Now()
-		if err := applyFile(ctx, db, *driver, version, string(body)); err != nil {
+		// 大账本首次回填可能超过连接检查的 30 秒，每个文件单独计时。
+		migrationCtx, stop := context.WithTimeout(context.Background(), 5*time.Minute)
+		err = applyFile(migrationCtx, db, *driver, version, string(body))
+		stop()
+		if err != nil {
 			log.Fatalf("应用 %s 失败：%v", version, err)
 		}
 		log.Printf("已应用 %s（%s，%d 条语句）", version, time.Since(start).Round(time.Millisecond), countStatements(string(body)))
@@ -208,14 +212,18 @@ var txControl = map[string]bool{
 }
 
 // splitStatements 按分号切分，忽略空白、只含注释的片段与事务控制语句。
-// 迁移文件不含 dollar-quoting 与函数体，无需处理嵌套引号块。
+// PostgreSQL 函数体使用成对的 $$，其中的行尾分号属于函数内部。
 func splitStatements(body string) []string {
 	var out []string
 	var sb strings.Builder
+	inFunction := false
 	for _, line := range strings.Split(body, "\n") {
 		sb.WriteString(line)
 		sb.WriteByte('\n')
-		if strings.HasSuffix(strings.TrimSpace(line), ";") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "--") && strings.Count(line, "$$")%2 != 0 {
+			inFunction = !inFunction
+		}
+		if !inFunction && strings.HasSuffix(strings.TrimSpace(line), ";") {
 			stmt := strings.TrimSpace(sb.String())
 			sb.Reset()
 			if meaningful(stmt) {

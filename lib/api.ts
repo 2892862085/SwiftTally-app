@@ -219,6 +219,7 @@ export type Account = {
   restore_rule?: 'principal' | 'final' | 'manual'
   include_in_forecast: boolean
   balance_minor?: number
+  movement_minor: number
   available_limit_minor?: number
   free_minor?: number
   archived: boolean
@@ -260,6 +261,7 @@ export type EntryInput = {
   claim_minor?: number
   outside_budget?: boolean
   goal_uses?: GoalUse[]
+  planner?: { id: string; version: number }
   from_account_id?: string
   to_account_id?: string
   fee_minor?: number
@@ -305,7 +307,7 @@ export type PostResult = Receipt | Approval
 export const isApproval = (r: PostResult): r is Approval => 'subject_id' in r && 'reviewer_id' in r
 export type EntryData = Partial<EntryInput> & { [k: string]: unknown }
 /**
- * 后端现状：省略契约必填的 book_seq、created_by、source，
+ * 后端现状：省略契约必填的 book_seq、created_by，
  * 额外返回顶层 kind 与 created_at。
  */
 export type Entry = {
@@ -314,11 +316,13 @@ export type Entry = {
   book_seq?: number
   status: 'posted' | 'voided' | 'disputed'
   created_by?: string
-  source?: 'manual' | 'import' | 'assistant' | 'mcp' | 'schedule' | 'system'
+  disputed?: boolean
+  source?: 'manual' | 'web' | 'worker' | 'import' | 'assistant' | 'mcp' | 'schedule' | 'system'
   kind?: string
   created_at?: string
   data: EntryData
   refundable_minor?: number
+  claim_remaining_minor?: number
   reimbursable_minor?: number
   /** member_id 是成员行 id；member_user_id 是登录用户 id，前端按它匹配「我」。 */
   splits?: { member_id: string; member_user_id?: string; paid_minor: number; share_minor: number }[]
@@ -493,6 +497,8 @@ export type RequestState = {
   code?: string
 }
 export type Balances = {
+  net_expense_minor: number
+  has_dispute: boolean
   basis_seq?: number
   /** 后端现状：逐人净额在 balances，不是 members；正数=应收，负数=应付。 */
   balances: {
@@ -628,7 +634,8 @@ export const accounts = {
       restore_rule?: Account['restore_rule']
     },
   ) => post<Account>(book(id) + '/accounts', body),
-  get: (id: string, accountId: string) => get<Account>(book(id) + '/accounts/' + accountId),
+  get: (id: string, accountId: string, at?: string) =>
+    get<Account>(book(id) + '/accounts/' + accountId, { at }),
   update: (id: string, accountId: string, body: Record<string, unknown>, version: number) =>
     patch<Account>(book(id) + '/accounts/' + accountId, body, { version }),
   /** 后端现状：字段是 at（契约写 as_of）。 */
@@ -663,7 +670,9 @@ export const entries = {
       creator_id?: string
       source?: string
       goal_id?: string
-      status?: 'posted' | 'voided' | 'disputed'
+      changed_after?: number
+      related_to?: string
+      status?: 'posted' | 'voided' | 'disputed' | 'all'
       limit?: number
       cursor?: string
     },
@@ -693,6 +702,7 @@ export const entries = {
       note?: string
       reason: string
       tags?: string[]
+      splits?: SplitInput[]
     },
     version: number,
     key?: string,

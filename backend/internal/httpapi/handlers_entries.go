@@ -2,9 +2,12 @@ package httpapi
 
 import (
 	"database/sql"
-	"errors"
+	"encoding/json"
 	"net/http"
+	"strconv"
 	"time"
+
+	"github.com/lib/pq"
 
 	"github.com/2892862085/SwiftTally-app/backend/internal/domain"
 	"github.com/2892862085/SwiftTally-app/backend/internal/service"
@@ -13,113 +16,122 @@ import (
 
 // EntryView 是契约的 Entry 结构。
 type EntryView struct {
-	ID                  string           `json:"id"`
-	Kind                string           `json:"kind"`
-	Status              string           `json:"status"`
-	Version             int64            `json:"version"`
-	Data                map[string]any   `json:"data"`
-	Splits              []map[string]any `json:"splits,omitempty"`
-	RefundableMinor     *int64           `json:"refundable_minor,omitempty"`
-	ClaimRemainingMinor *int64           `json:"claim_remaining_minor,omitempty"`
-	CreatedAt           string           `json:"created_at"`
+	ID                  string          `json:"id"`
+	Kind                string          `json:"kind"`
+	Status              string          `json:"status"`
+	Version             int64           `json:"version"`
+	Data                map[string]any  `json:"data"`
+	Source              string          `json:"source"`
+	Disputed            bool            `json:"disputed,omitempty"`
+	Splits              json.RawMessage `json:"splits,omitempty"`
+	RefundableMinor     *int64          `json:"refundable_minor,omitempty"`
+	ClaimRemainingMinor *int64          `json:"claim_remaining_minor,omitempty"`
+	CreatedAt           string          `json:"created_at"`
+}
+
+// 先按时间索引选出一页当前版本，再补充分摊、标签和跨月退款。
+// 关联子查询各自聚合，避免多对多连接把同一笔金额重复计算。
+const entrySelect = `SELECT e.book_id,e.id,e.kind,e.status,e.current_version,e.created_at,
+ e.origin_id,e.source,e.disputed,r.id AS revision_id,r.amount_minor,r.currency,
+ r.occurred_at,r.category_id,r.account_id,r.to_account_id,r.merchant,r.note,r.reimbursable_minor
+ FROM entry_revisions r JOIN entries e ON e.book_id=r.book_id AND e.id=r.entry_id
+ AND e.current_version=r.revision WHERE r.book_id=?`
+
+func (s *Server) entryViews(r *http.Request, selection string, args ...any) ([]*EntryView, error) {
+	query := `WITH page AS MATERIALIZED (` + selection + `)
+ SELECT p.id,p.kind,p.status,p.current_version,p.created_at,p.origin_id,p.source,p.disputed,
+ p.amount_minor,p.currency,p.occurred_at,p.category_id,p.account_id,p.to_account_id,
+ p.merchant,p.note,p.reimbursable_minor,
+ (SELECT json_agg(json_build_object('member_id',sp.member_id,'member_user_id',m.user_id,
+          'paid_minor',abs(sp.paid_minor),'share_minor',abs(sp.share_minor)) ORDER BY sp.member_id)
+    FROM splits sp JOIN members m ON m.book_id=sp.book_id AND m.id=sp.member_id
+   WHERE sp.book_id=p.book_id AND sp.revision_id=p.revision_id),
+ ARRAY(SELECT t.tag FROM entry_tags t WHERE t.entry_id=p.id AND t.book_id=p.book_id ORDER BY t.tag),
+ CASE WHEN p.kind='expense' THEN COALESCE((
+    SELECT SUM(rv.amount_minor) FROM entries child JOIN entry_revisions rv
+    ON rv.book_id=child.book_id AND rv.entry_id=child.id AND rv.revision=child.current_version
+    WHERE child.book_id=p.book_id AND child.origin_id=p.id AND child.status='posted'
+    AND child.kind IN ('refund','reimbursement')),0) ELSE 0 END
+ FROM page p ORDER BY p.occurred_at DESC,p.id DESC`
+	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(query), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []*EntryView{}
+	for rows.Next() {
+		var ev EntryView
+		var occurredAt, createdAt time.Time
+		var amount, claim, refunded int64
+		var currency, merchant, note string
+		var categoryID, accountID, toAccountID, originID sql.NullString
+		var splits []byte
+		var tags pq.StringArray
+		if err := rows.Scan(&ev.ID, &ev.Kind, &ev.Status, &ev.Version, &createdAt, &originID, &ev.Source, &ev.Disputed,
+			&amount, &currency, &occurredAt, &categoryID, &accountID, &toAccountID, &merchant, &note, &claim, &splits, &tags, &refunded); err != nil {
+			return nil, err
+		}
+		ev.CreatedAt = store.FormatTime(createdAt)
+		ev.Data = map[string]any{"kind": ev.Kind, "amount_minor": amount, "currency": currency,
+			"occurred_at": occurredAt.UTC().Format(time.RFC3339Nano)}
+		for key, value := range map[string]string{"category_id": categoryID.String, "account_id": accountID.String,
+			"to_account_id": toAccountID.String, "origin_id": originID.String, "merchant": merchant, "note": note} {
+			if value != "" {
+				ev.Data[key] = value
+			}
+		}
+		if len(tags) > 0 {
+			ev.Data["tags"] = tags
+		}
+		if len(splits) > 0 {
+			ev.Splits = splits
+		}
+		if ev.Kind == "expense" {
+			remaining := max(0, amount-refunded)
+			ev.RefundableMinor = &remaining
+			if claim > 0 {
+				ev.Data["claim_minor"] = claim
+				left := min(remaining, max(0, claim-refunded))
+				ev.ClaimRemainingMinor = &left
+			}
+		}
+		items = append(items, &ev)
+	}
+	return items, rows.Err()
 }
 
 func (s *Server) loadEntryView(r *http.Request, bookID, entryID string) (*EntryView, *domain.AppError) {
-	var ev EntryView
-	var occurredAt time.Time
-	var amountMinor int64
-	var currency, merchant, note string
-	var categoryID, accountID, toAccountID, originID sql.NullString
-	var createdAt time.Time
-	err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT e.id, e.kind, e.status, e.current_version, e.created_at,
-		        r.amount_minor, r.currency, r.occurred_at, r.category_id, r.account_id,
-		        r.to_account_id, r.merchant, r.note, e.origin_id
-		   FROM entries e
-		   JOIN entry_revisions r ON r.entry_id = e.id AND r.book_id = e.book_id
-		                        AND r.revision = e.current_version
-		  WHERE e.book_id = ? AND e.id = ?`), bookID, entryID).
-		Scan(&ev.ID, &ev.Kind, &ev.Status, &ev.Version, &createdAt,
-			&amountMinor, &currency, &occurredAt, &categoryID, &accountID,
-			&toAccountID, &merchant, &note, &originID)
+	items, err := s.entryViews(r, entrySelect+` AND e.id=?`, bookID, entryID)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, domain.ErrNotVisible("流水不存在")
-		}
 		return nil, domain.NewError(domain.CodeTemporary, "读取流水失败")
 	}
-	ev.CreatedAt = store.FormatTime(createdAt)
-	data := map[string]any{
-		"kind":         ev.Kind,
-		"amount_minor": amountMinor,
-		"currency":     currency,
-		"occurred_at":  store.FormatTime(occurredAt),
+	if len(items) == 0 {
+		return nil, domain.ErrNotVisible("流水不存在")
 	}
-	if categoryID.Valid {
-		data["category_id"] = categoryID.String
-	}
-	if accountID.Valid {
-		data["account_id"] = accountID.String
-	}
-	if toAccountID.Valid {
-		data["to_account_id"] = toAccountID.String
-	}
-	if merchant != "" {
-		data["merchant"] = merchant
-	}
-	if note != "" {
-		data["note"] = note
-	}
-	if originID.Valid {
-		data["origin_id"] = originID.String
-	}
-	ev.Data = data
+	return items[0], nil
+}
 
-	// 分摊
-	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT sp.member_id, COALESCE(m.user_id, ''), sp.paid_minor, sp.share_minor
-		   FROM splits sp
-		   JOIN entry_revisions r ON r.id = sp.revision_id
-		   LEFT JOIN members m ON m.book_id = sp.book_id AND m.id = sp.member_id
-		  WHERE r.book_id = ? AND r.entry_id = ? AND r.revision = ?`),
-		bookID, entryID, ev.Version)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var memberID string
-			var memberUserID string
-			var paid, share int64
-			if err := rows.Scan(&memberID, &memberUserID, &paid, &share); err == nil {
-				// member_id 是成员行 id（外键），member_user_id 供前端按登录用户匹配
-				s := map[string]any{
-					"member_id": memberID, "paid_minor": paid, "share_minor": share,
-				}
-				if memberUserID != "" {
-					s["member_user_id"] = memberUserID
-				}
-				ev.Splits = append(ev.Splits, s)
-			}
-		}
+// 日志中同一流水可能出现多次。转账手续费与主单共用一个变更序号，退款也需更新原单余量。
+// 日志已清理、批量分类合并或跨度太大时，客户端只重读正在看的月份。
+func (s *Server) changedEntries(r *http.Request, bookID string, after int64) ([]string, *domain.AppError) {
+	var seq, count int64
+	var ids pq.StringArray
+	err := s.DB.QueryRowContext(r.Context(), `WITH changes AS MATERIALIZED (
+    SELECT subject_id,subject FROM change_log WHERE book_id=$1 AND seq>$2 ORDER BY seq LIMIT 501
+ ), changed AS (
+    SELECT subject_id AS id FROM changes
+    UNION SELECT origin_id FROM entries WHERE book_id=$1 AND id IN (SELECT subject_id FROM changes) AND origin_id IS NOT NULL
+    UNION SELECT id FROM entries WHERE book_id=$1 AND group_id IN (SELECT subject_id FROM changes)
+ )
+ SELECT change_seq,(SELECT count(*) FROM changes WHERE subject='entry'),ARRAY(SELECT id FROM changed)
+ FROM books WHERE id=$1`, bookID, after).Scan(&seq, &count, &ids)
+	if err != nil {
+		return nil, domain.NewError(domain.CodeTemporary, "读取流水变更失败")
 	}
-
-	// 可退余量：原单金额 − 累计退款 − 累计报销回款
-	if ev.Kind == "expense" {
-		var refunded int64
-		_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT COALESCE(SUM(r.amount_minor), 0)
-			   FROM entry_revisions r
-			   JOIN entries e ON e.id = r.entry_id AND e.book_id = r.book_id
-			  WHERE r.book_id = ? AND e.origin_id = ? AND e.status = 'posted'
-			    AND e.kind IN ('refund', 'reimbursement')
-			    AND r.revision = e.current_version`),
-			bookID, entryID).Scan(&refunded)
-		rem := amountMinor - refunded
-		if rem < 0 {
-			rem = 0
-		}
-		ev.RefundableMinor = &rem
+	if count > 500 || seq-after != count {
+		return nil, domain.NewError(domain.CodeCursorExpired, "请重新读取当月流水")
 	}
-	return &ev, nil
+	return ids, nil
 }
 
 func (s *Server) listEntries(w http.ResponseWriter, r *http.Request) {
@@ -133,7 +145,7 @@ func (s *Server) listEntries(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, appErr)
 		return
 	}
-	limit, appErr := parseLimit(r)
+	limit, appErr := parsePageLimit(r, 500)
 	if appErr != nil {
 		writeError(w, r, appErr)
 		return
@@ -141,20 +153,40 @@ func (s *Server) listEntries(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	loc := c.Loc()
 
-	query := `SELECT e.id FROM entries e
-	          JOIN entry_revisions r ON r.entry_id = e.id AND r.book_id = e.book_id
-	                               AND r.revision = e.current_version
-	          WHERE e.book_id = ?`
+	query := entrySelect
 	args := []any{c.BookID}
 	filterParts := []string{}
 
 	// 默认有效流水
-	if v := q.Get("status"); v != "" {
+	if v := q.Get("status"); v == "all" {
+		query += ` AND e.status IN ('posted','voided','disputed')`
+		filterParts = append(filterParts, "status=all")
+	} else if v != "" {
 		query += ` AND e.status = ?`
 		args = append(args, v)
 		filterParts = append(filterParts, "status="+v)
 	} else {
 		query += ` AND e.status = 'posted'`
+	}
+	if v := q.Get("changed_after"); v != "" {
+		after, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || after < 0 {
+			writeError(w, r, invalid("changed_after 须为非负整数"))
+			return
+		}
+		ids, appErr := s.changedEntries(r, c.BookID, after)
+		if appErr != nil {
+			writeError(w, r, appErr)
+			return
+		}
+		query += ` AND e.id=ANY(?::text[])`
+		args = append(args, pq.Array(ids))
+		filterParts = append(filterParts, "changed_after="+v)
+	}
+	if v := q.Get("related_to"); v != "" {
+		query += ` AND (e.id=? OR e.origin_id=? OR e.id=(SELECT origin_id FROM entries WHERE book_id=? AND id=?))`
+		args = append(args, v, v, c.BookID, v)
+		filterParts = append(filterParts, "related_to="+v)
 	}
 	if v := q.Get("kind"); v != "" {
 		query += ` AND e.kind = ?`
@@ -246,43 +278,25 @@ func (s *Server) listEntries(w http.ResponseWriter, r *http.Request) {
 		}
 		// lastKey 形如 "2026-12-17T12:20:00Z|entry_10"
 		parts := splitN(lastKey, "|", 2)
-		if len(parts) == 2 {
-			t, err := store.ParseTime(parts[0])
-			if err == nil {
-				query += ` AND (r.occurred_at < ? OR (r.occurred_at = ? AND e.id < ?))`
-				args = append(args, t, t, parts[1])
-			}
+		t, err := store.ParseTime(parts[0])
+		if len(parts) != 2 || parts[1] == "" || err != nil {
+			writeError(w, r, domain.NewError(domain.CodeCursorExpired, "流水游标无效"))
+			return
 		}
+		query += ` AND (r.occurred_at,r.entry_id) < (?,?)`
+		args = append(args, t, parts[1])
 	}
 
-	query += ` ORDER BY r.occurred_at DESC, e.id DESC LIMIT ?`
+	query += ` ORDER BY r.occurred_at DESC, r.entry_id DESC LIMIT ?`
 	args = append(args, limit+1)
 
-	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(query), args...)
+	items, err := s.entryViews(r, query, args...)
 	if err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "检索流水失败"))
 		return
 	}
-	defer rows.Close()
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			writeError(w, r, domain.NewError(domain.CodeTemporary, "检索流水失败"))
-			return
-		}
-		ids = append(ids, id)
-	}
-	items := []*EntryView{}
-	for _, id := range ids {
-		ev, appErr := s.loadEntryView(r, c.BookID, id)
-		if appErr != nil {
-			continue
-		}
-		items = append(items, ev)
-	}
 	out := map[string]any{"items": items}
-	if len(ids) > limit {
+	if len(items) > limit {
 		items = items[:limit]
 		out["items"] = items
 		last := items[len(items)-1]
@@ -440,6 +454,7 @@ func (s *Server) reviseEntry(w http.ResponseWriter, r *http.Request) {
 		Note        string               `json:"note,omitempty"`
 		Reason      string               `json:"reason"`
 		Tags        []string             `json:"tags,omitempty"`
+		Splits      []service.SplitInput `json:"splits,omitempty"`
 	}
 	if _, appErr := readBodyInto(r, &in); appErr != nil {
 		writeError(w, r, appErr)
@@ -465,7 +480,7 @@ func (s *Server) reviseEntry(w http.ResponseWriter, r *http.Request) {
 		in.Currency = "CNY"
 	}
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
+	tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
 	if txErr != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
 		return
@@ -489,6 +504,14 @@ func (s *Server) reviseEntry(w http.ResponseWriter, r *http.Request) {
 	}
 	if status == "voided" {
 		writeError(w, r, domain.NewError(domain.CodeDependencyConflict, "已作废的流水不能更正"))
+		return
+	}
+	if c.IsPair() && in.AccountID != "" {
+		writeError(w, r, domain.ErrValidation("共同本不允许附私人账户"))
+		return
+	}
+	if c.IsPair() && kind == "refund" {
+		writeError(w, r, domain.ErrValidation("请作废原退款后重新记录共同退款"))
 		return
 	}
 
@@ -580,6 +603,21 @@ func (s *Server) reviseEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if c.IsPair() && kind == "expense" {
+		if len(in.Splits) == 0 && oldAmount == in.AmountMinor {
+			if _, err := tx.Exec(r.Context(), `INSERT INTO splits (id,book_id,revision_id,member_id,paid_minor,share_minor)
+ SELECT 'spl_' || replace(gen_random_uuid()::text,'-',''),book_id,?,member_id,paid_minor,share_minor
+ FROM splits WHERE book_id=? AND revision_id=?`, newRevID, c.BookID, oldRevID); err != nil {
+				writeError(w, r, unavailable())
+				return
+			}
+		} else if issue := service.WriteSplits(r.Context(), tx, c, newRevID, service.EntryInput{
+			Kind: kind, AmountMinor: in.AmountMinor, Splits: in.Splits,
+		}); issue != nil {
+			writeError(w, r, issue)
+			return
+		}
+	}
 	// 按新生效日写入新变动
 	newDelta := -in.AmountMinor
 	if kind == "income" {
@@ -635,6 +673,17 @@ func (s *Server) reviseEntry(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// 作废与恢复共用冲回逻辑。保留每个账户的原生效日，跳过已经冲回的变动。
+func reverseMovements(r *http.Request, tx *store.Tx, bookID, revisionID string) error {
+	_, err := tx.Exec(r.Context(), `INSERT INTO movements
+    (id, book_id, revision_id, account_id, delta_minor, effective_at, reverses_id)
+ SELECT 'mov_' || replace(gen_random_uuid()::text,'-',''), m.book_id, m.revision_id,
+        m.account_id, -m.delta_minor, m.effective_at, m.id
+ FROM movements m WHERE m.book_id=? AND m.revision_id=? AND m.reverses_id IS NULL
+   AND NOT EXISTS (SELECT 1 FROM movements rev WHERE rev.reverses_id=m.id)`, bookID, revisionID)
+	return err
+}
+
 func (s *Server) voidEntry(w http.ResponseWriter, r *http.Request) {
 	sess, appErr := s.requireMutation(r)
 	if appErr != nil {
@@ -664,7 +713,7 @@ func (s *Server) voidEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
+	tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
 	if txErr != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
 		return
@@ -712,52 +761,15 @@ func (s *Server) voidEntry(w http.ResponseWriter, r *http.Request) {
 	// 还原扣款：冲回全部变动
 	var revID string
 	var amount int64
-	var accountID sql.NullString
-	var occurredAt time.Time
 	if err := tx.QueryRow(r.Context(),
-		`SELECT r.id, r.amount_minor, r.account_id, r.occurred_at
-		   FROM entry_revisions r WHERE r.book_id = ? AND r.entry_id = ? AND r.revision = ?`,
-		c.BookID, entryID, currentVersion).
-		Scan(&revID, &amount, &accountID, &occurredAt); err != nil {
+		`SELECT id, amount_minor FROM entry_revisions WHERE book_id = ? AND entry_id = ? AND revision = ?`,
+		c.BookID, entryID, currentVersion).Scan(&revID, &amount); err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "读取版本失败"))
 		return
 	}
-
-	rows, err := tx.Query(r.Context(),
-		`SELECT id, account_id, delta_minor, effective_at FROM movements
-		  WHERE book_id = ? AND revision_id = ? AND reverses_id IS NULL`,
-		c.BookID, revID)
-	if err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "读取变动失败"))
+	if err := reverseMovements(r, tx, c.BookID, revID); err != nil {
+		writeError(w, r, domain.NewError(domain.CodeTemporary, "冲回变动失败"))
 		return
-	}
-	type mv struct {
-		id, accountID string
-		delta         int64
-		at            time.Time
-	}
-	var mvs []mv
-	for rows.Next() {
-		var m mv
-		if err := rows.Scan(&m.id, &m.accountID, &m.delta, &m.at); err != nil {
-			rows.Close()
-			writeError(w, r, domain.NewError(domain.CodeTemporary, "读取变动失败"))
-			return
-		}
-		mvs = append(mvs, m)
-	}
-	rows.Close()
-
-	for _, m := range mvs {
-		if _, err := tx.Exec(r.Context(),
-			`INSERT INTO movements (id, book_id, revision_id, account_id, delta_minor,
-			                        effective_at, reverses_id, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			store.NewID("mov"), c.BookID, revID, m.accountID, -m.delta,
-			m.at, m.id, store.Now()); err != nil {
-			writeError(w, r, domain.NewError(domain.CodeTemporary, "冲回变动失败"))
-			return
-		}
 	}
 
 	// 还原额度占用
@@ -832,7 +844,7 @@ func (s *Server) restoreEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
+	tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
 	if txErr != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
 		return
@@ -841,9 +853,12 @@ func (s *Server) restoreEntry(w http.ResponseWriter, r *http.Request) {
 
 	entryID := PathParam(r, "entry_id")
 	var currentVersion int64
+	var currentRevisionID string
 	if err := tx.QueryRow(r.Context(),
-		`SELECT current_version FROM entries WHERE book_id = ? AND id = ? FOR UPDATE`,
-		c.BookID, entryID).Scan(&currentVersion); err != nil {
+		`SELECT e.current_version, rv.id FROM entries e JOIN entry_revisions rv
+		 ON (rv.book_id,rv.entry_id,rv.revision)=(e.book_id,e.id,e.current_version)
+		 WHERE e.book_id = ? AND e.id = ? FOR UPDATE OF e`,
+		c.BookID, entryID).Scan(&currentVersion, &currentRevisionID); err != nil {
 		writeError(w, r, domain.ErrNotVisible("流水不存在"))
 		return
 	}
@@ -852,53 +867,55 @@ func (s *Server) restoreEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 指定历史版本，追加新版本
-	var amount int64
-	var currency, merchant, note string
-	var occurredAt time.Time
-	var categoryID, accountID sql.NullString
-	err := tx.QueryRow(r.Context(),
-		`SELECT amount_minor, currency, occurred_at, category_id, account_id, merchant, note
-		   FROM entry_revisions WHERE book_id = ? AND entry_id = ? AND revision = ?`,
-		c.BookID, entryID, in.Revision).
-		Scan(&amount, &currency, &occurredAt, &categoryID, &accountID, &merchant, &note)
-	if err != nil {
+	// 先冲回当前版本，避免恢复时在账户汇总里同时保留新旧两笔。
+	if err := reverseMovements(r, tx, c.BookID, currentRevisionID); err != nil {
+		writeError(w, r, unavailable())
+		return
+	}
+	newRevision := currentVersion + 1
+	newRevID := store.NewID("rev")
+	var sourceID string
+	var accountID sql.NullString
+	err := tx.QueryRow(r.Context(), `WITH source AS (
+    SELECT * FROM entry_revisions WHERE book_id=? AND entry_id=? AND revision=?
+ )
+ INSERT INTO entry_revisions (id,book_id,entry_id,revision,amount_minor,currency,occurred_at,
+    category_id,account_id,to_account_id,merchant,note,reason,tags,reimbursable_minor,created_by)
+ SELECT ?,book_id,entry_id,?,amount_minor,currency,occurred_at,category_id,account_id,
+    to_account_id,merchant,note,?,tags,reimbursable_minor,? FROM source
+ RETURNING (SELECT id FROM source),account_id`,
+		c.BookID, entryID, in.Revision, newRevID, newRevision, "恢复到版本 "+itoa64(in.Revision), sess.UserID).Scan(&sourceID, &accountID)
+	if err == sql.ErrNoRows {
 		writeError(w, r, domain.ErrNotVisible("指定的历史版本不存在"))
 		return
 	}
-
-	newRevision := currentVersion + 1
-	newRevID := store.NewID("rev")
-	if _, err := tx.Exec(r.Context(),
-		`INSERT INTO entry_revisions (id, book_id, entry_id, revision, amount_minor,
-		                              currency, occurred_at, category_id, account_id,
-		                              merchant, note, reason, created_at, created_by)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		newRevID, c.BookID, entryID, newRevision, amount, currency, occurredAt,
-		categoryID, accountID, merchant, note,
-		"恢复到版本 "+itoa64(in.Revision), store.Now(), sess.UserID); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "恢复失败"))
+	if err != nil {
+		writeError(w, r, unavailable())
 		return
 	}
 
-	var kind string
-	if err := tx.QueryRow(r.Context(),
-		`SELECT kind FROM entries WHERE book_id = ? AND id = ?`, c.BookID, entryID).Scan(&kind); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "读取流水失败"))
+	// 按原收付方向恢复，包括转账两端。旧版更正的冲回行没有标记，取各账户最早的变动。
+	var delta int64
+	err = tx.QueryRow(r.Context(), `WITH original AS (
+    SELECT DISTINCT ON (account_id) book_id, account_id, delta_minor, effective_at
+    FROM movements WHERE book_id=? AND revision_id=? AND reverses_id IS NULL
+    ORDER BY account_id, created_at, id
+ ), restored AS (
+    INSERT INTO movements (id,book_id,revision_id,account_id,delta_minor,effective_at)
+    SELECT 'mov_' || replace(gen_random_uuid()::text,'-',''),book_id,?,account_id,delta_minor,effective_at
+    FROM original RETURNING account_id,delta_minor
+ )
+ SELECT COALESCE(SUM(delta_minor),0) FROM restored WHERE account_id=?`,
+		c.BookID, sourceID, newRevID, accountID).Scan(&delta)
+	if err != nil {
+		writeError(w, r, unavailable())
 		return
 	}
-	delta := -amount
-	if kind == "income" {
-		delta = amount
-	}
-	if accountID.Valid {
-		if _, err := tx.Exec(r.Context(),
-			`INSERT INTO movements (id, book_id, revision_id, account_id, delta_minor,
-			                        effective_at, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			store.NewID("mov"), c.BookID, newRevID, accountID.String, delta,
-			occurredAt, store.Now()); err != nil {
-			writeError(w, r, domain.NewError(domain.CodeTemporary, "写变动失败"))
+	if c.IsPair() {
+		if _, err := tx.Exec(r.Context(), `INSERT INTO splits (id,book_id,revision_id,member_id,paid_minor,share_minor)
+ SELECT 'spl_' || replace(gen_random_uuid()::text,'-',''),book_id,?,member_id,paid_minor,share_minor
+ FROM splits WHERE book_id=? AND revision_id=?`, newRevID, c.BookID, sourceID); err != nil {
+			writeError(w, r, unavailable())
 			return
 		}
 	}
@@ -956,13 +973,18 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 		AccountID      string   `json:"account_id,omitempty"`
 		RefundMemberID string   `json:"refund_member_id,omitempty"`
 	}
-	if _, appErr := readBodyInto(r, &in); appErr != nil {
+	raw, appErr := readBodyInto(r, &in)
+	if appErr != nil {
 		writeError(w, r, appErr)
 		return
 	}
 	if err := domain.ValidatePositiveAmount(in.AmountMinor); err != nil {
 		writeError(w, r, domain.ErrValidation("退款金额必须为正整数分").
 			WithField("/amount_minor", "POSITIVE", "金额必须为正"))
+		return
+	}
+	if c.IsPair() && (in.AccountID != "" || in.RefundMemberID == "") {
+		writeError(w, r, domain.ErrValidation("共同退款请指定收款人，不可关联私人账户"))
 		return
 	}
 	occurredAt, err := store.ParseTime(in.OccurredAt)
@@ -975,9 +997,8 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 		in.Currency = "CNY"
 	}
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
-	if txErr != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
+	tx, scope := s.beginVersionedChange(w, r, sess, c, raw)
+	if tx == nil {
 		return
 	}
 	defer tx.Rollback()
@@ -1068,6 +1089,12 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "写退款版本失败"))
 		return
 	}
+	if c.IsPair() {
+		if issue := service.WriteRefundSplits(r.Context(), tx, c.BookID, entryID, revID, in.RefundMemberID, in.AmountMinor, refunded); issue != nil {
+			writeError(w, r, issue)
+			return
+		}
+	}
 	if accountID != "" {
 		if _, err := tx.Exec(r.Context(),
 			`INSERT INTO movements (id, book_id, revision_id, account_id, delta_minor,
@@ -1107,20 +1134,19 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "写变更记录失败"))
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "提交失败"))
+	receipt := service.Receipt{
+		ID: refundID, Status: "posted", Version: 1, BookSeq: seq,
+		Impact: service.Impact{ExpenseDeltaMinor: -in.AmountMinor},
+	}
+	if accountID != "" {
+		receipt.Impact.AccountDeltaMinor = &in.AmountMinor
+	}
+	response, err := json.Marshal(receipt)
+	if err != nil || tx.FinishIdempotency(r.Context(), scope, http.StatusCreated, response, refundID) != nil || tx.Commit() != nil {
+		writeError(w, r, unavailable())
 		return
 	}
-
-	// 退款冲减消费，净支出减少
-	d := in.AmountMinor
-	writeJSON(w, http.StatusCreated, service.Receipt{
-		ID: refundID, Status: "posted", Version: 1, BookSeq: seq,
-		Impact: service.Impact{
-			AccountDeltaMinor: &d,
-			ExpenseDeltaMinor: -in.AmountMinor,
-		},
-	})
+	writeJSON(w, http.StatusCreated, receipt)
 }
 
 func (s *Server) postReimbursement(w http.ResponseWriter, r *http.Request) {
@@ -1174,7 +1200,7 @@ func (s *Server) postReimbursement(w http.ResponseWriter, r *http.Request) {
 		in.Currency = "CNY"
 	}
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
+	tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
 	if txErr != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
 		return
@@ -1306,10 +1332,14 @@ func (s *Server) closeClaim(w http.ResponseWriter, r *http.Request) {
 	}
 
 	entryID := PathParam(r, "entry_id")
+	tx, err := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
+	if err != nil {
+		writeError(w, r, unavailable())
+		return
+	}
+	defer tx.Rollback()
 	var currentVersion int64
-	if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT current_version FROM entries WHERE book_id = ? AND id = ? FOR UPDATE`),
-		c.BookID, entryID).Scan(&currentVersion); err != nil {
+	if err := tx.QueryRow(r.Context(), `SELECT current_version FROM entries WHERE book_id=? AND id=? FOR UPDATE`, c.BookID, entryID).Scan(&currentVersion); err != nil {
 		writeError(w, r, domain.ErrNotVisible("原单不存在"))
 		return
 	}
@@ -1317,12 +1347,16 @@ func (s *Server) closeClaim(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, domain.ErrVersionConflict("原单已被更新，请核对后重试", currentVersion))
 		return
 	}
-	// 保留实际支出和已到账回款，仅关闭未收回部分
-	if _, err := s.DB.ExecContext(r.Context(), s.DB.Rebind(
-		`UPDATE entry_revisions SET reimbursable_minor = 0, reason = ?
-		  WHERE book_id = ? AND entry_id = ? AND revision = ?`),
-		in.Reason, c.BookID, entryID, currentVersion); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "关闭待收失败"))
+	if _, err := tx.Exec(r.Context(), `UPDATE entry_revisions SET reimbursable_minor=0,reason=? WHERE book_id=? AND entry_id=? AND revision=?`, in.Reason, c.BookID, entryID, currentVersion); err != nil {
+		writeError(w, r, unavailable())
+		return
+	}
+	if err := tx.RecordChange(r.Context(), "entry", entryID, "claim_closed"); err != nil {
+		writeError(w, r, unavailable())
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, r, unavailable())
 		return
 	}
 	writeJSON(w, http.StatusOK, ack(entryID, "claim_closed", currentVersion))

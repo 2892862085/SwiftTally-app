@@ -26,7 +26,7 @@ export const expenseCats = [
   '其他',
 ]
 export const incomeCats = ['工资', '兼职', '利息', '其他收入']
-export type Account = { name: string; kind: string; opening: number | null }
+export type Account = { name: string; kind: string; opening: number | null; movementTotal?: number }
 export type Rule = {
   id: string
   name: string
@@ -73,12 +73,16 @@ export type Item = {
   tags?: string
   channel?: string
   claim?: number
+  refundable?: number
+  claimRemaining?: number
   paid?: number
   share?: number
   status?: '待确认' | '已作废' | '待发生'
   disputed?: boolean
   source?: string
   batch?: string
+  /** 只由规划页发起；必须由用户在记账弹窗中确认。 */
+  planner?: { id: string; version: number }
 }
 export type Entry = Item & { history?: Item[] }
 export type Settlement = {
@@ -93,6 +97,14 @@ export type Book = {
   name: string
   shared: boolean
   entries: Entry[]
+  sharedTotals?: {
+    total: number
+    paid: number
+    share: number
+    net: number
+    settled: number
+    disputed: boolean
+  }
   budgets: Record<string, Budget>
   rules: Rule[]
   accounts: Account[]
@@ -140,6 +152,18 @@ export const active = (b: Book) => b.entries.filter((e) => !e.status)
 export const isBack = (e: Item) => e.kind === '退款' || e.kind === '报销回款'
 export const cost = (e: Item) => (e.kind === '支出' ? e.amount : isBack(e) ? -e.amount : 0)
 export const income = (e: Item) => (e.kind === '收入' ? e.amount : 0)
+export function dailyTotals(rows: Entry[]) {
+  const result = new Map<string, { earned: number; spent: number }>()
+  for (const e of rows) {
+    if (e.status) continue
+    const date = e.time.slice(0, 10)
+    const total = result.get(date) ?? { spent: 0, earned: 0 }
+    total.spent += cost(e)
+    total.earned += income(e)
+    result.set(date, total)
+  }
+  return result
+}
 export const incoming = (k: Kind) => ['收入', '退款', '报销回款', '借入', '收回'].includes(k)
 export const transfer = (k: Kind) => k === '转账' || k === '还款'
 export function movement(e: Item, name: string) {
@@ -148,6 +172,7 @@ export function movement(e: Item, name: string) {
 export function balance(b: Book, account: string, until = '9999') {
   const a = b.accounts.find((a) => a.name === account)
   if (!a || a.opening === null) return null
+  if (until === '9999' && a.movementTotal !== undefined) return a.opening + a.movementTotal
   return (
     a.opening +
     sum(
@@ -158,12 +183,14 @@ export function balance(b: Book, account: string, until = '9999') {
 }
 export const byTime = (a: Item, b: Item) => b.time.localeCompare(a.time) || b.id.localeCompare(a.id)
 export const left = (b: Book, e: Item) =>
+  e.refundable ??
   e.amount -
-  sum(
-    active(b).filter((x) => x.origin === e.id),
-    (x) => x.amount,
-  )
+    sum(
+      active(b).filter((x) => x.origin === e.id),
+      (x) => x.amount,
+    )
 export const claimLeft = (b: Book, e: Item) =>
+  e.claimRemaining ??
   Math.min(
     left(b, e),
     (e.claim || 0) -
@@ -214,9 +241,12 @@ export function split(amount: number, weight = 1, total = 2, selfPaid = true) {
     r = (a % t) * 2n
   return Number(a / t) + (r > t || (r === t && selfPaid) ? 1 : 0)
 }
-export function together(b: Book, rows: Entry[] = active(b)) {
-  const paid = sum(rows, (e) => (e.paid || 0) * (isBack(e) ? -1 : 1))
-  const share = sum(rows, (e) => (e.share || 0) * (isBack(e) ? -1 : 1))
+export function together(b: Book, rows?: Entry[]) {
+  if (!rows && b.sharedTotals) return b.sharedTotals
+  rows ??= active(b)
+  const sharedCosts = rows.filter((e) => e.kind === '支出' || e.kind === '退款')
+  const paid = sum(sharedCosts, (e) => (e.paid || 0) * (isBack(e) ? -1 : 1))
+  const share = sum(sharedCosts, (e) => (e.share || 0) * (isBack(e) ? -1 : 1))
   const total = sum(rows, cost)
   const settled = sum(
     b.settlements.filter((s) => s.state === '已结清'),
@@ -281,8 +311,15 @@ export function saveEntry(b: Book, input: Item) {
       const valid = (name?: string) => b.accounts.some((a) => a.name === name)
       if (!valid(e.account)) throw Error('请选择有效账户')
       if (transfer(e.kind) && (!valid(e.to) || e.to === e.account)) throw Error('请选择不同的转入账户')
-    } else if (!['支出', '退款'].includes(e.kind) || e.account || e.to || e.note || e.tags || e.channel)
-      throw Error('共同本仅记录公开支出与退款')
+    } else if (
+      !['支出', '收入', '退款'].includes(e.kind) ||
+      e.account ||
+      e.to ||
+      e.note ||
+      e.tags ||
+      e.channel
+    )
+      throw Error('共同本仅记录公开收支与退款')
     if (e.claim && (e.claim > e.amount || e.kind !== '支出')) throw Error('可报销额度不能超过支出')
     if (isBack(e) || e.kind === '归还' || e.kind === '收回') {
       const orig = others.find((r) => r.id === e.origin)
@@ -311,6 +348,7 @@ export function saveEntry(b: Book, input: Item) {
     }
     if (
       b.shared &&
+      e.kind !== '收入' &&
       [e.paid, e.share].some((n) => n === undefined || !Number.isInteger(n) || n < 0 || n > e.amount)
     )
       throw Error('请核对实付和应担')
